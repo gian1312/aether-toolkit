@@ -123,7 +123,7 @@
         "pol": { "type": "integer", "default": 0, "enum": [0, 1] },
         "conf": { "type": "number", "default": 0.5 },
         "rel": { "type": "number", "default": 0.5 },
-        "earth_radius_mode": { "type": "string", "default": "FOUR_THIRDS", "enum": ["FOUR_THIRDS", "ADVANCED"] },
+        "earth_radius_mode": { "type": "string", "default": "FOUR_THIRDS", "enum": ["FOUR_THIRDS", "REAL", "ADVANCED"] },
         "bwd_scan_interval": { "type": ["integer", "null"] },
         "bwd_scan_min_range_m": { "type": ["number", "null"] },
         "ltm_capacity": { "type": ["integer", "null"] }

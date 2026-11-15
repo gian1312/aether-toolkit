@@ -116,7 +116,7 @@ def validate_job(obj, ctx):
     # propagation (optional)
     if isinstance(obj.get("propagation"), dict):
         pr = obj["propagation"]
-        _enum(pr, "earth_radius_mode", {"FOUR_THIRDS", "ADVANCED"}, f"{ctx}.propagation")
+        _enum(pr, "earth_radius_mode", {"FOUR_THIRDS", "REAL", "ADVANCED"}, f"{ctx}.propagation")
         _enum(pr, "pol", {0, 1}, f"{ctx}.propagation")
         if "radio_climate" in pr:
             check(pr["radio_climate"] in range(1, 8), f"{ctx}.propagation.radio_climate: expected 1..7")

@@ -2762,7 +2762,7 @@ profile is set and samples the finest first.
 | `pol` | u32 | `0` | Polarization: `0`=horizontal, `1`=vertical. |
 | `conf` | f64 | `0.50` | ITM confidence fraction. |
 | `rel` | f64 | `0.50` | ITM reliability fraction. |
-| `earth_radius_mode` | string | `"FOUR_THIRDS"` | `"FOUR_THIRDS"` (built-in refractivity k-factor) or `"ADVANCED"` (Sandia/Doerry adaptive). |
+| `earth_radius_mode` | string | `"FOUR_THIRDS"` | `"FOUR_THIRDS"`: LOS, MIN_ALT and SIMPLE_LOSS use k = 4/3; ITM derives its curvature from `eno_ns_surfref` (k ≈ 4/3 at 301 N-units at sea level). `"REAL"` (engine ≥ 0.5.2): k = 1, the true earth radius of 6371 km, in every model, task and backend; in the WASM build ITM with `"REAL"` runs on the CPU backend only. `"ADVANCED"`: Sandia/Doerry adaptive, CPU ITM only. Engines before 0.5.2 run `"REAL"`, and every engine runs an unknown value, as `"FOUR_THIRDS"`; from 0.5.2 an unknown value logs a caution. |
 | `bwd_scan_interval` | u32? | `null` | Backward-scan tuning. |
 | `bwd_scan_min_range_m` | f32? | `null` | Backward-scan tuning. |
 | `ltm_capacity` | u32? | `null` | Long-term-memory peak capacity. |
