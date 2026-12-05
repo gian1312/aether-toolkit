@@ -4357,9 +4357,12 @@ Every release from the first signed engine release on also publishes
 * Consumers fetch the **versioned** sig (`manifests/v{version}/latest.json.sig`,
   `version` taken from the manifest and checked to be `X.Y.Z` before it goes
   into a URL), so a manifest/sig pair cannot straddle a release upload.
-* A bad signature is always fatal. A *missing* signature is tolerated only for
-  manifests whose `version` is at or below the last unsigned release (0.4.7);
-  anything newer without a valid signature is refused.
+* A bad **or missing** signature is always fatal, whatever `version` the
+  manifest names. Until 2026-12-05 the plugin tolerated a missing signature for
+  manifests at or below 0.4.7, the last release published before signing; that
+  rule read the version from the unsigned manifest itself, so anyone able to
+  write the manifest could name 0.4.7 and skip the signature. It is gone, and
+  consumers must not bring such a rule back.
 
 ---
 
