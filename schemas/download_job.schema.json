@@ -189,7 +189,8 @@
       "properties": {
         "filename": {
           "type": "string",
-          "description": "Output .abt filename within output_dir."
+          "pattern": "^(?!\\.$)(?!.*\\.\\.)[^/\\\\:]+$",
+          "description": "Output .abt filename within output_dir. A plain file name: not empty, not '.', without '..', '/', '\\' or ':' (CONTRACT changelog 52); anything else fails the job before any request."
         },
         "ul_lat": {
           "type": "number",

@@ -66,7 +66,9 @@ where
                                                 Connection: close\r\n\r\n");
                     }
                     Reply::Trickle => {
-                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\
+                        // A length under the 64 MiB body cap (changelog 52),
+                        // so the tile is read — and cut by the deadline.
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 10000000\r\n\
                                                 Connection: close\r\n\r\n");
                         for _ in 0..3600 {
                             if stream.write_all(&[0u8]).is_err() || stream.flush().is_err() { return; }

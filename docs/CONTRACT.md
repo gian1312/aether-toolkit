@@ -1631,6 +1631,36 @@ crates in this workspace (`aether_converter`, `aether_export`,
 >    list, a batch at launch, a download after its terrain and a repair
 >    before its burn; slow, burning the store's every building, and failing
 >    on a store of two zooms or with an unreadable file.
+> 52. **Converter hardening against hostile tile servers and job files
+>    (§1.2, §9b; additive for every input a legitimate server or consumer
+>    sends; `aether_converter` after 0.2.14, version not yet bumped;
+>    2026-12-06).** Security re-audit findings E2–E6 and C-14. No job-JSON
+>    field, marker line, exit code or `.abt` byte changes for any input that
+>    worked before. (a) **Response size.** A tile or building-PBF response
+>    body may be at most 64 MiB (real tiles are below ~4 MB): a declared
+>    `Content-Length` over it is refused before reading, a body that grows
+>    past it is cut off; the tile fails, never retried, classed `decode`
+>    (`reason=decode`, `decode=N`), and goes to the parent fill like any
+>    other failure; the parent fill drops such an ancestor. Before, the
+>    header's length was reserved up front (10^15 aborted the process) and
+>    a streamed body was buffered without limit. The in-memory/WASM paths
+>    refuse a declared or arrived length over the cap before copying the
+>    body into wasm memory (the browser itself buffers it). (b) **Gzip.** A
+>    gzipped building PBF may inflate to at most 64 MiB; past that the tile
+>    is undecodable, exactly like a corrupt gzip stream. (c) **Redirects.**
+>    The native client still follows up to 10 redirects, across hosts, but
+>    refuses one from `https` to a non-`https` URL (a redirect error, never
+>    retried, classed `other`, as "too many redirects" always was). The
+>    browser's fetch is left to the page's CSP and mixed-content rules.
+>    (d) **Tile edge.** A tile whose header gives an edge over 4096 px is a
+>    tile-geometry fault (table in §9b), refused before any pixel buffer is
+>    allocated; 256, 512, 1024 … 4096 decode as before. (e) **Building
+>    GeoJSON** (WASM `decode_buildings_to_geojson`): a layer `extent` of 0
+>    reads as the MVT default 4096 (also when burning), and a feature with a
+>    non-finite coordinate or height is left out — the output was `inf`/`NaN`,
+>    not JSON. (f) **Output names.** `tiles[].filename` must be a plain file
+>    name (§9b `SubTileSpec`; `schemas/download_job.schema.json` carries the
+>    rule as a `pattern`); `../x.abt` wrote outside `output_dir`.
 
 > **Version note (verified against source):** the task that commissioned this
 > contract referred to "engine 0.4.x", but the engine's own
@@ -3697,7 +3727,7 @@ Authority: `crates/aether_converter/src/download.rs` (`DownloadJob` / `SubTileSp
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `filename` | string | Output `.abt` name within `output_dir`. |
+| `filename` | string | Output `.abt` name within `output_dir`. A plain file name (changelog 52): empty, `.`, anything containing `..`, `/`, `\` or `:` (so no absolute path or drive prefix) fails the CLI `download` job — full run or repair — before any request or file: `tiles[<i>].filename "<name>" is not a plain file name: …`. |
 | `ul_lat` | f64 | Upper-left latitude. |
 | `ul_lon` | f64 | Upper-left longitude (east-positive). |
 | `size_px` | u32 | Tile side (px). |
@@ -3726,7 +3756,7 @@ This does **not** change the ground resolution: `zoom` is the caller's choice
 and is untouched. A 512 px z12 tile covers exactly the ground a 256 px z12 tile
 covers, with four times the samples, and the area-averaging of §6 absorbs them.
 
-Three tile-geometry faults are **hard errors**, each naming what arrived. They
+Four tile-geometry faults are **hard errors**, each naming what arrived. They
 abort the whole run rather than counting as one lost tile, because tile geometry
 is a property of the service and every other tile is wrong the same way:
 
@@ -3734,6 +3764,7 @@ is a property of the service and every other tile is wrong the same way:
 |-------|----------------------------------------|
 | Non-square tile | `tile is {w}x{h} px; XYZ tiles must be square` |
 | Not 8 bits per channel | `tile is {n}-bit; XYZ terrain tiles must be 8 bits per channel` |
+| Edge over 4096 px (changelog 52; checked from the header, before decoding) | `tile is {w}x{h} px; XYZ tile edges above 4096 px are refused` |
 | Mixed sizes in one run | `tile x={x} y={y} is {a}x{a} px but this source already served {b}x{b} px tiles; one XYZ service cannot mix tile sizes — the assembly grid has one stride.` |
 
 These are distinct from the `Tile download failed:` refusal above: that one

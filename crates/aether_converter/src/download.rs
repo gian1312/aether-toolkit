@@ -290,6 +290,90 @@ const DEFAULT_TILE_PX: usize = 256;
 /// made before the first tile arrives. MapTiler's `@2x` terrain-RGB is 512.
 const MAX_TILE_PX: usize = 512;
 
+/// The largest tile edge [`decode_tile`] accepts, checked from the header
+/// before any pixel buffer is allocated. Terrain services serve 256 or 512 px
+/// (some `@2x` variants 1024); a larger edge is refused as tile geometry
+/// ([`TILE_GEOMETRY_ERR`]) rather than decoded into a buffer the header
+/// alone sized — a 58 KB PNG claiming 4096² costs 64 MiB, a 16383² WebP 1 GiB.
+pub const MAX_TILE_EDGE_PX: usize = 4096;
+
+/// The largest response body one tile or building-PBF request may deliver,
+/// and the largest a gzipped PBF may inflate to ([`crate::mvt::maybe_gunzip`]).
+/// Real terrain tiles are below ~2 MB and vector tiles below ~4 MB; past this
+/// the body is refused (a declared `Content-Length` before reading, a
+/// streamed body as soon as it grows past it) instead of being buffered.
+pub const MAX_TILE_BODY_BYTES: usize = 64 << 20;
+
+/// A tile response body larger than [`MAX_TILE_BODY_BYTES`]. Never retried
+/// ([`is_retryable`]); classed `decode` ([`FetchFailure::of`]) — the server
+/// answered, with nothing usable as a tile.
+#[derive(Debug)]
+struct TileBodyTooLarge {
+    /// The size seen: the declared `Content-Length`, or what had arrived.
+    bytes: u64,
+    declared: bool,
+}
+
+impl std::fmt::Display for TileBodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = if self.declared { "declared Content-Length" } else { "body" };
+        write!(
+            f,
+            "tile body refused before decode: {what} {} bytes exceeds the {MAX_TILE_BODY_BYTES}-byte limit",
+            self.bytes
+        )
+    }
+}
+
+impl std::error::Error for TileBodyTooLarge {}
+
+/// `Err` when a declared `Content-Length` is over [`MAX_TILE_BODY_BYTES`].
+fn check_declared_body_len(declared: Option<u64>) -> Result<()> {
+    match declared {
+        Some(n) if n > MAX_TILE_BODY_BYTES as u64 => {
+            Err(TileBodyTooLarge { bytes: n, declared: true }.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The most a response's declared length may reserve up front. A body grows
+/// as it arrives; the hint only saves the first reallocations. It must stay
+/// small: a run holds up to `max_connections` (default 256) bodies at once,
+/// so a hint of the full cap let a server reserve 256 x 64 MiB with headers
+/// alone, without sending a byte of body. (Native only: in the browser the
+/// fetch API buffers the body itself.)
+#[cfg(not(target_arch = "wasm32"))]
+const BODY_HINT_MAX_BYTES: usize = 1 << 20;
+
+/// The capacity to start a body buffer with, given the declared length.
+#[cfg(not(target_arch = "wasm32"))]
+fn body_capacity_hint(declared: Option<u64>) -> usize {
+    declared.unwrap_or(0).min(BODY_HINT_MAX_BYTES as u64) as usize
+}
+
+/// `Err` when a body of `len` bytes (so far) is over [`MAX_TILE_BODY_BYTES`].
+fn check_body_len(len: usize) -> Result<()> {
+    if len > MAX_TILE_BODY_BYTES {
+        return Err(TileBodyTooLarge { bytes: len as u64, declared: false }.into());
+    }
+    Ok(())
+}
+
+/// Read a whole response body, refusing one over [`MAX_TILE_BODY_BYTES`]:
+/// up front when its `Content-Length` says so, else as soon as the bytes
+/// that arrived exceed it (a chunked or close-delimited body has no length).
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_body_capped(mut resp: reqwest::Response) -> Result<Vec<u8>> {
+    check_declared_body_len(resp.content_length())?;
+    let mut body = Vec::with_capacity(body_capacity_hint(resp.content_length()));
+    while let Some(c) = resp.chunk().await? {
+        check_body_len(body.len().saturating_add(c.len()))?;
+        body.extend_from_slice(&c);
+    }
+    Ok(body)
+}
+
 /// Decode one terrain tile — PNG or WebP — into metres, with the square tile
 /// edge it came at.
 ///
@@ -315,6 +399,7 @@ pub fn decode_tile(body: &[u8], dec: fn(u8, u8, u8) -> f32) -> Result<(Vec<f32>,
     let decoder = png::Decoder::new(std::io::Cursor::new(body));
     let mut reader = decoder.read_info()?;
     let info = reader.info().clone();
+    check_tile_edge(info.width as usize, info.height as usize)?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let frame = reader.next_frame(&mut buf)?;
     let bytes = &buf[..frame.buffer_size()];
@@ -340,6 +425,7 @@ fn decode_webp(body: &[u8], dec: fn(u8, u8, u8) -> f32) -> Result<(Vec<f32>, usi
         .map_err(|e| anyhow::anyhow!("WebP decode error: {e}"))?;
     let (w, h) = decoder.dimensions();
     let (w, h) = (w as usize, h as usize);
+    check_tile_edge(w, h)?;
     if w != h || w == 0 {
         anyhow::bail!("{TILE_GEOMETRY_ERR}: tile is {w}x{h} px; XYZ tiles must be square");
     }
@@ -352,6 +438,17 @@ fn decode_webp(body: &[u8], dec: fn(u8, u8, u8) -> f32) -> Result<(Vec<f32>, usi
         .read_image(&mut buf)
         .map_err(|e| anyhow::anyhow!("WebP decode error: {e}"))?;
     Ok((samples_to_metres(&buf, w, h, ch, dec), w))
+}
+
+/// Refuse, from the header alone, a tile whose edge is over
+/// [`MAX_TILE_EDGE_PX`] — before the decoder allocates its output buffer.
+fn check_tile_edge(w: usize, h: usize) -> Result<()> {
+    if w.max(h) > MAX_TILE_EDGE_PX {
+        anyhow::bail!(
+            "{TILE_GEOMETRY_ERR}: tile is {w}x{h} px; XYZ tile edges above {MAX_TILE_EDGE_PX} px are refused"
+        );
+    }
+    Ok(())
 }
 
 /// Interleaved 8-bit samples (`ch` per pixel, RGB first) → metres via `dec`.
@@ -687,9 +784,9 @@ async fn fetch_decode_raw(
     if !resp.status().is_success() {
         return (None, None);
     }
-    let Ok(body) = resp.bytes().await else { return (None, None) };
+    let Ok(body) = read_body_capped(resp).await else { return (None, None) };
     match decoder.decode(&body, zoom, false) {
-        Ok(grid) => (Some(grid), keep.then(|| Cached::Body(body.to_vec()))),
+        Ok(grid) => (Some(grid), keep.then_some(Cached::Body(body))),
         Err(_) => (None, None),
     }
 }
@@ -1032,6 +1129,9 @@ impl FetchFailure {
     fn of(e: &anyhow::Error) -> Self {
         if e.downcast_ref::<TileDeadlineExpired>().is_some() {
             return FetchFailure::Timeout;
+        }
+        if e.downcast_ref::<TileBodyTooLarge>().is_some() {
+            return FetchFailure::Decode;
         }
         if let Some(s) = e.downcast_ref::<HttpStatus>() {
             return FetchFailure::Http(s.code);
@@ -1999,7 +2099,58 @@ fn tile_client_with(
         .tcp_keepalive(std::time::Duration::from_secs(15))
         .connect_timeout(connect)
         .read_timeout(idle)
+        .redirect(tile_redirect_policy())
         .build()
+}
+
+/// How many redirects one tile request follows — reqwest's default.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_REDIRECTS: usize = 10;
+
+/// Why a redirect is refused: it would leave `https` for a scheme without
+/// transport security (a body fetched that way lands in the raw-tile cache).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct RedirectDowngrade {
+    to: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for RedirectDowngrade {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused redirect from https to non-https URL {}", self.to)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for RedirectDowngrade {}
+
+/// `Err` when a redirect from `from` (the URL that answered 3xx) to `to`
+/// would leave `https`. Any other redirect — another host included: tile
+/// hosts and object stores redirect across hosts — is allowed.
+#[cfg(not(target_arch = "wasm32"))]
+fn redirect_allowed(from: Option<&reqwest::Url>, to: &reqwest::Url) -> std::result::Result<(), RedirectDowngrade> {
+    match from {
+        Some(f) if f.scheme() == "https" && to.scheme() != "https" => {
+            Err(RedirectDowngrade { to: to.to_string() })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The native tile client's redirect policy: reqwest's default (follow up to
+/// [`MAX_REDIRECTS`]) minus any `https` → non-`https` step. A refusal is a
+/// reqwest redirect error, which — like "too many redirects" before it — is
+/// never retried and is classed `other`.
+#[cfg(not(target_arch = "wasm32"))]
+fn tile_redirect_policy() -> reqwest::redirect::Policy {
+    let limited = reqwest::redirect::Policy::limited(MAX_REDIRECTS);
+    reqwest::redirect::Policy::custom(move |attempt| {
+        match redirect_allowed(attempt.previous().last(), attempt.url()) {
+            Ok(()) => limited.redirect(attempt),
+            Err(e) => attempt.error(e),
+        }
+    })
 }
 
 /// A tile request the server answered with a non-2xx status.
@@ -2137,7 +2288,13 @@ async fn fetch_tile_body_until(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut resp = resp;
-        let mut body = Vec::with_capacity(resp.content_length().unwrap_or(0) as usize);
+        // A declared length over the cap is refused before reading, and the
+        // hint reserves at most BODY_HINT_MAX_BYTES (it once reserved whatever
+        // the header claimed: 10^15 bytes aborted the process).
+        if let Err(e) = check_declared_body_len(resp.content_length()) {
+            return (Err(e), timing);
+        }
+        let mut body = Vec::with_capacity(body_capacity_hint(resp.content_length()));
         let mut last = Instant::now();
         loop {
             let next = match deadline {
@@ -2149,6 +2306,10 @@ async fn fetch_tile_body_until(
                     let gap = last.elapsed();
                     if gap > timing.max_gap { timing.max_gap = gap; }
                     last = Instant::now();
+                    // Stop reading the moment the body outgrows the cap.
+                    if let Err(e) = check_body_len(body.len().saturating_add(c.len())) {
+                        return (Err(e), timing);
+                    }
                     body.extend_from_slice(&c);
                 }
                 Some(Ok(None)) => return (Ok(body), timing),
@@ -2168,8 +2329,17 @@ async fn fetch_tile_body_until(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = deadline;
+        // The browser's fetch buffers the body itself and cannot be cut off
+        // mid-stream from here: refuse a declared length over the cap before
+        // asking for the bytes, and what arrived over it before copying it.
+        if let Err(e) = check_declared_body_len(resp.content_length()) {
+            return (Err(e), timing);
+        }
         match resp.bytes().await {
-            Ok(b) => (Ok(b.to_vec()), timing),
+            Ok(b) => match check_body_len(b.len()) {
+                Ok(()) => (Ok(b.to_vec()), timing),
+                Err(e) => (Err(e), timing),
+            },
             Err(e) => (Err(e.into()), timing),
         }
     }
@@ -3139,7 +3309,9 @@ async fn fetch_bodies_web(urls: &[String], js_fetch: Option<&js_sys::Function>) 
                     if v.is_null() || v.is_undefined() {
                         None
                     } else {
-                        Some(js_sys::Uint8Array::new(&v).to_vec())
+                        // Over the cap: not copied into wasm memory, no tile.
+                        let buf = js_sys::Uint8Array::new(&v);
+                        check_body_len(buf.length() as usize).ok().map(|()| buf.to_vec())
                     }
                 })
                 .collect()
@@ -3347,7 +3519,14 @@ async fn download_all_tiles_web(
 
                 if status == "fulfilled" {
                     let value = js_sys::Reflect::get(&entry, &"value".into()).unwrap();
-                    let bytes = js_sys::Uint8Array::new(&value).to_vec();
+                    let buf = js_sys::Uint8Array::new(&value);
+                    // A body over the cap is not copied into wasm memory.
+                    if let Err(e) = check_body_len(buf.length() as usize) {
+                        eprintln!("[DownloadWeb] tile x={tx} y={ty}: {e}");
+                        stats.err_other.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let bytes = buf.to_vec();
                     stats.bytes_downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     stats.ok_count.fetch_add(1, Ordering::Relaxed);
                     result_map.insert((*tx, *ty), RawTile::Bytes(bytes));
@@ -3484,11 +3663,43 @@ pub fn run_download(job_file: &Path) -> Result<()> {
     run_download_tuned(job_file, DownloadTuning::default()).map(|_| ())
 }
 
+/// Refuse a job whose `tiles[].filename` is not a plain file name inside
+/// `output_dir`: empty, `.`, `..` anywhere in it, a `/` or `\` separator, or a
+/// `:` (a Windows drive prefix or NTFS stream). Absolute paths need one of
+/// those, so none gets through. Checked before anything runs — no request,
+/// no file. The consumers' names (`tile_N47.50E8.00_10m.abt`, the
+/// `aether-plan/1` pattern) contain none of them.
+#[cfg(feature = "native")]
+fn check_output_filenames(job: &DownloadJob) -> Result<()> {
+    for (i, spec) in job.tiles.iter().enumerate() {
+        let name = spec.filename.as_str();
+        let mut parts = Path::new(name).components();
+        let one_plain_part = matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        );
+        if name.is_empty()
+            || name.contains(['/', '\\', ':'])
+            || name.contains("..")
+            || name == "."
+            || !one_plain_part
+        {
+            anyhow::bail!(
+                "tiles[{i}].filename {name:?} is not a plain file name: an output tile is \
+                 written inside output_dir, so its name may not be empty, contain '/', '\\', \
+                 ':' or '..', or be absolute"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// [`run_download`] with explicit [`DownloadTuning`].
 #[cfg(feature = "native")]
 pub fn run_download_tuned(job_file: &Path, tuning: DownloadTuning) -> Result<DownloadReport> {
     let content = fs::read_to_string(job_file)?;
     let mut job: DownloadJob = serde_json::from_str(&content)?;
+    check_output_filenames(&job)?;
 
     // Make room for the connections under the open-file limit (unix: raise
     // the soft limit, best effort); where even the raised limit cannot hold
@@ -7217,6 +7428,254 @@ mod tests {
         // The OS did not say: no line, never `0`.
         assert_eq!(peak_rss_line(None, Some(2048 << 20)), None);
         assert_eq!(peak_rss_line(None, None), None);
+    }
+
+    // ── Hostile tile servers: body cap, redirects, tile edge ──
+
+    /// Loopback server answering 200 to requests whose line contains `only`
+    /// (404 to the rest; every request when `only` is `None`): `declared` as
+    /// its `Content-Length` (none: the body ends at close), then `prefix`,
+    /// then zeros up to `total` bytes, written until the client hangs up.
+    fn oversize_server(
+        declared: Option<u64>, prefix: Vec<u8>, total: usize, only: Option<&'static str>,
+    ) -> u16 {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let prefix = prefix.clone();
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(stream.try_clone().unwrap());
+                    let mut req = String::new();
+                    if r.read_line(&mut req).unwrap_or(0) == 0 { return; }
+                    let mut l = String::new();
+                    while r.read_line(&mut l).unwrap_or(0) > 0 && l != "\r\n" { l.clear(); }
+                    if only.is_some_and(|p| !req.contains(p)) {
+                        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\
+                                                Connection: close\r\n\r\n");
+                        return;
+                    }
+                    let cl = declared.map(|n| format!("Content-Length: {n}\r\n")).unwrap_or_default();
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{cl}Connection: close\r\n\r\n");
+                    if stream.write_all(&prefix).is_err() { return; }
+                    let zeros = vec![0u8; 1 << 20];
+                    let mut sent = prefix.len();
+                    while sent < total {
+                        let k = zeros.len().min(total - sent);
+                        if stream.write_all(&zeros[..k]).is_err() { return; }
+                        sent += k;
+                    }
+                    let _ = stream.flush();
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_declared_length_over_the_cap_is_refused_before_anything_is_reserved() {
+        // The old capacity hint reserved what the header claimed: 10^15
+        // bytes aborted the whole process ("memory allocation … failed").
+        let port = oversize_server(Some(1_000_000_000_000_000), vec![1, 2, 3], 3, None);
+        let e = fetch_once(port, 2000).0.unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(msg.contains("Content-Length 1000000000000000"), "{msg}");
+        assert_eq!(FetchFailure::of(&e), FetchFailure::Decode, "{msg}");
+        assert!(!is_retryable(&e), "the server's answer, not a transport fault: {msg}");
+    }
+
+    #[test]
+    fn a_body_that_outgrows_the_cap_is_cut_off_whatever_it_starts_with() {
+        // A valid tile followed by junk: the PNG decoder would ignore the
+        // tail, so only the cap stands between the server and our memory.
+        let png = terrarium_png(256, 256, png::BitDepth::Eight);
+        let total = (64 << 20) + 4096;
+        for declared in [None, Some(total as u64)] {
+            let port = oversize_server(declared, png.clone(), total, None);
+            let e = match fetch_once(port, 5000).0 {
+                Ok(b) => panic!("a body of {} bytes (over 64 MiB) was accepted", b.len()),
+                Err(e) => e,
+            };
+            let msg = format!("{e:#}");
+            assert!(msg.contains("exceeds the 67108864-byte limit"), "{msg}");
+            assert_eq!(FetchFailure::of(&e), FetchFailure::Decode, "{msg}");
+            assert!(!is_retryable(&e), "{msg}");
+        }
+        // At the cap exactly, a body is still read whole.
+        let port = oversize_server(None, png.clone(), 64 << 20, None);
+        let body = fetch_once(port, 5000).0.expect("a body of exactly 64 MiB is accepted");
+        assert_eq!(body.len(), 64 << 20);
+        assert!(decode_tile(&body, dec_terrarium).is_ok());
+    }
+
+    #[test]
+    fn the_parent_fill_refuses_an_ancestor_body_over_the_cap() {
+        // z=11: candidates z10..z6. z10 answers a valid 256 px tile padded
+        // past 64 MiB, everything else 404s: the fill must not use it.
+        let png = terrarium_png(256, 256, png::BitDepth::Eight);
+        let port = oversize_server(None, png, (64 << 20) + 4096, Some(" /10/"));
+        let tpl = format!("http://127.0.0.1:{port}/{{z}}/{{x}}/{{y}}.png");
+        let fill = rt().block_on(fill_from_parents(
+            &tile_client(4).unwrap(), &tpl, 11, 1080, 712, dec_terrarium, None,
+            std::time::Duration::from_secs(20),
+        ));
+        assert!(fill.is_none(), "an over-size ancestor body was used: {:?}",
+                fill.map(|f| f.coarsest_zoom));
+    }
+
+    #[test]
+    fn the_body_cap_checks_count_bytes_exactly() {
+        assert!(check_body_len(MAX_TILE_BODY_BYTES).is_ok());
+        assert!(check_body_len(MAX_TILE_BODY_BYTES + 1).is_err());
+        assert!(check_declared_body_len(None).is_ok());
+        assert!(check_declared_body_len(Some(MAX_TILE_BODY_BYTES as u64)).is_ok());
+        assert!(check_declared_body_len(Some(MAX_TILE_BODY_BYTES as u64 + 1)).is_err());
+        assert_eq!(MAX_TILE_BODY_BYTES, 64 << 20);
+    }
+
+    #[test]
+    fn a_declared_length_reserves_at_most_one_mebibyte_up_front() {
+        // 256 connections each told "64 MiB follows" must not reserve 16 GiB
+        // before a byte of body has arrived.
+        assert_eq!(body_capacity_hint(None), 0);
+        assert_eq!(body_capacity_hint(Some(0)), 0);
+        assert_eq!(body_capacity_hint(Some(70_000)), 70_000);
+        assert_eq!(body_capacity_hint(Some(1 << 20)), 1 << 20);
+        assert_eq!(body_capacity_hint(Some((1 << 20) + 1)), 1 << 20);
+        assert_eq!(body_capacity_hint(Some(MAX_TILE_BODY_BYTES as u64)), 1 << 20);
+        assert_eq!(body_capacity_hint(Some(u64::MAX)), 1 << 20);
+    }
+
+    #[test]
+    fn a_redirect_may_change_host_but_never_leave_https() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        let ok = |from: &str, to: &str| redirect_allowed(Some(&u(from)), &u(to)).is_ok();
+        assert!(!ok("https://tiles.example/1/2/3.png", "http://tiles.example/1/2/3.png"));
+        assert!(!ok("https://tiles.example/1/2/3.png", "ftp://other.example/x"));
+        assert!(ok("https://tiles.example/1/2/3.png", "https://bucket.s3.example/x.png"));
+        assert!(ok("http://tiles.example/1/2/3.png", "https://tiles.example/1/2/3.png"));
+        assert!(ok("http://tiles.example/1/2/3.png", "http://other.example/1/2/3.png"));
+        assert!(redirect_allowed(None, &u("http://a.example/")).is_ok());
+        let e = redirect_allowed(Some(&u("https://a.example/")), &u("http://b.example/t.png"))
+            .unwrap_err().to_string();
+        assert!(e.contains("http://b.example/t.png"), "{e}");
+        // The native client carries this policy, not reqwest's default
+        // (whose Debug form omits `redirect_policy`).
+        let c = format!("{:?}", tile_client(1).unwrap());
+        assert!(c.contains("redirect_policy"), "the tile client uses the default policy: {c}");
+    }
+
+    /// Loopback server: `/r/<n>/…` redirects to `http://localhost:<port>/r/<n-1>/…`
+    /// (another host name than the `127.0.0.1` it was asked as), `/r/0/…`
+    /// answers a 256 px Terrarium PNG.
+    fn redirect_chain_server() -> u16 {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let png = terrarium_png(256, 256, png::BitDepth::Eight);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let png = png.clone();
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(stream.try_clone().unwrap());
+                    let mut req = String::new();
+                    if r.read_line(&mut req).unwrap_or(0) == 0 { return; }
+                    let mut l = String::new();
+                    while r.read_line(&mut l).unwrap_or(0) > 0 && l != "\r\n" { l.clear(); }
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let n: usize = path.split('/').nth(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    if n == 0 {
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                                                Connection: close\r\n\r\n", png.len());
+                        let _ = stream.write_all(&png);
+                    } else {
+                        let _ = write!(stream, "HTTP/1.1 302 Found\r\n\
+                                                Location: http://localhost:{port}/r/{}/1/1/1.png\r\n\
+                                                Content-Length: 0\r\nConnection: close\r\n\r\n", n - 1);
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn plain_redirects_are_still_followed_across_hosts_up_to_ten() {
+        let port = redirect_chain_server();
+        let get = |n: usize| fetch_once_url(&format!("http://127.0.0.1:{port}/r/{n}/1/1/1.png"));
+        let body = get(10).expect("ten redirects, across a host change, are followed");
+        assert!(decode_tile(&body, dec_terrarium).is_ok());
+        let e = get(11).expect_err("the eleventh is not");
+        let r = e.downcast_ref::<reqwest::Error>().expect("a reqwest redirect error");
+        assert!(r.is_redirect(), "{e:#}");
+        assert!(!is_retryable(&e));
+        assert_eq!(FetchFailure::of(&e), FetchFailure::Other);
+    }
+
+    fn fetch_once_url(url: &str) -> Result<Vec<u8>> {
+        let client = tile_client_with(
+            4, std::time::Duration::from_secs(2), std::time::Duration::from_secs(5),
+        ).unwrap();
+        rt().block_on(fetch_tile_body(&client, url)).0
+    }
+
+    /// The signature and IHDR of a `w`x`h` 8-bit RGB PNG, a two-byte IDAT
+    /// and IEND: enough for `read_info`, nothing for a frame.
+    fn png_header_only(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut wr = enc.write_header().unwrap();
+            wr.write_chunk(png::chunk::IDAT, &[0x78, 0x9c]).unwrap();
+        }
+        out
+    }
+
+    /// RIFF/WEBP/VP8L with only the lossless header: `w`x`h`, no image data.
+    fn webp_header_only(w: u32, h: u32) -> Vec<u8> {
+        let hdr: u32 = (w - 1) | ((h - 1) << 14);
+        let mut vp8l = vec![0x2f];
+        vp8l.extend_from_slice(&hdr.to_le_bytes());
+        vp8l.push(0); // pad to an even chunk size
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(4 + 8 + vp8l.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBPVP8L");
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&vp8l);
+        out
+    }
+
+    #[test]
+    fn a_tile_edge_over_4096_is_refused_as_geometry_before_decoding() {
+        for (what, body) in [
+            ("png 4097", png_header_only(4097, 4097)),
+            ("png 16000", png_header_only(16000, 16000)),
+            ("png wide", png_header_only(20000, 256)),
+            ("webp 4097", webp_header_only(4097, 4097)),
+            ("webp 16383", webp_header_only(16383, 16383)),
+        ] {
+            let e = decode_tile(&body, dec_terrarium).unwrap_err().to_string();
+            assert!(e.contains(TILE_GEOMETRY_ERR), "{what}: must be classed as geometry; got {e:?}");
+            assert!(e.contains("above 4096 px"), "{what}: {e:?}");
+        }
+        // 4096 itself passes the edge check (and fails later, on the
+        // missing pixel data, as a plain decode error).
+        for (what, body) in [("png", png_header_only(4096, 4096)), ("webp", webp_header_only(4096, 4096))] {
+            let e = decode_tile(&body, dec_terrarium).unwrap_err().to_string();
+            assert!(!e.contains(TILE_GEOMETRY_ERR), "{what} 4096 is a legal edge; got {e:?}");
+        }
+        // Every edge a service serves still decodes.
+        for edge in [256u32, 512, 1024] {
+            let (_, ts) = decode_tile(&terrarium_png(edge, edge, png::BitDepth::Eight), dec_terrarium).unwrap();
+            assert_eq!(ts, edge as usize);
+            let (_, ts) = decode_tile(&terrarium_webp(edge, edge), dec_terrarium).unwrap();
+            assert_eq!(ts, edge as usize);
+        }
     }
 
     #[cfg(all(feature = "native", any(unix, windows)))]

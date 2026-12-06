@@ -183,7 +183,9 @@ pub(crate) fn decode_rings(cmds: &[u32], extent: u32, tile_x: u32, tile_y: u32, 
     let tile_n = tile_to_lat(tile_y, z);
     let tile_s = tile_to_lat(tile_y + 1, z);
     let tile_origin_lon = tile_to_lon(tile_x, z);
-    let ext = extent as f64;
+    // An `extent` of 0 would divide every vertex into ±inf/NaN; MVT spec 2.1
+    // §4.1 gives 4096 as the default (the `unwrap_or(4096)` of the callers).
+    let ext = if extent == 0 { 4096.0 } else { extent as f64 };
 
     let mut rings: Vec<DecodedRing> = Vec::new();
     let mut ring: Vec<(f64, f64)> = Vec::new();
@@ -524,12 +526,28 @@ pub struct ApplyBuildingsResult {
 }
 
 /// Decompress gzip if magic bytes present, otherwise return as-is.
+///
+/// The output is capped at [`MAX_GUNZIP_BYTES`]: a stream that inflates past
+/// it (1 MB → 1 GiB is easy) is treated like a corrupt one — the input comes
+/// back as-is, and since a gzip stream starts with `0x1f` (protobuf field 3
+/// with the invalid wire type 7), every caller's PBF decode then fails for
+/// that tile, exactly as for a gzip error.
 pub fn maybe_gunzip(data: &[u8]) -> Vec<u8> {
+    gunzip_capped(data, MAX_GUNZIP_BYTES)
+}
+
+/// The most a gzipped PBF may inflate to (vector tiles are below ~4 MB).
+pub const MAX_GUNZIP_BYTES: usize = crate::download::MAX_TILE_BODY_BYTES;
+
+/// [`maybe_gunzip`] with the cap as a parameter.
+fn gunzip_capped(data: &[u8], limit: usize) -> Vec<u8> {
     if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
         use std::io::Read;
-        let mut decoder = flate2::read::GzDecoder::new(data);
+        let decoder = flate2::read::GzDecoder::new(data);
         let mut decompressed = Vec::new();
-        if decoder.read_to_end(&mut decompressed).is_ok() {
+        // One byte past the limit tells "exactly the limit" from "more".
+        let read = decoder.take(limit as u64 + 1).read_to_end(&mut decompressed);
+        if read.is_ok() && decompressed.len() <= limit {
             return decompressed;
         }
     }
@@ -595,6 +613,13 @@ pub fn decode_buildings_to_geojson(
 
     // Buffer-zone duplicates: the same whole-ring rule as the rasterising paths.
     drop_duplicate_buildings(&mut all_buildings, BuildingPolygon::duplicate_key);
+
+    // JSON has no inf or NaN: `{:.7}` would print `inf`/`NaN` and the page's
+    // JSON.parse would refuse the whole collection. Drop such a feature.
+    let finite = |r: &[(f64, f64)]| r.iter().all(|&(lon, lat)| lon.is_finite() && lat.is_finite());
+    all_buildings.retain(|b| {
+        b.height_m.is_finite() && finite(&b.coords) && b.holes.iter().all(|h| finite(h))
+    });
 
     // One closed GeoJSON ring: the first vertex repeated at the end.
     let push_ring = |out: &mut String, ring: &[(f64, f64)]| {
@@ -715,6 +740,66 @@ mod tests {
         assert_eq!(stats.rings_degenerate, 1);
         assert_eq!((polys.len(), polys[0].holes.len()), (1, 1));
         assert_eq!((px(&buf, 20, 20), px(&buf, 32, 32)), (ROOF, GROUND));
+    }
+
+    #[test]
+    fn a_layer_extent_of_0_reads_as_the_default_4096_never_as_inf() {
+        // `{:.7}` of the inf/NaN an extent of 0 produced is `inf`/`NaN` —
+        // not JSON, so the page's JSON.parse refused the whole collection.
+        let tile = building_tile(&[(12.0, vec![exterior(1024, 1024, 3072, 3072)])]);
+        let mut zero = Tile::decode(&tile[..]).unwrap();
+        zero.layers[0].extent = Some(0);
+        let zero = zero.encode_to_vec();
+
+        let json = decode_buildings_to_geojson(&[zero.clone()], &[8531], &[5752], 14).unwrap();
+        assert!(!json.contains("inf") && !json.contains("NaN"), "{json}");
+        let doc: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        let want = decode_buildings_to_geojson(&[tile], &[8531], &[5752], 14).unwrap();
+        let want: serde_json::Value = serde_json::from_str(&want).unwrap();
+        assert_eq!(doc, want, "extent 0 decodes exactly like the default 4096");
+
+        // The rasterising paths read the same vertices.
+        let (polys, _) = extract_buildings_from_pbf(&zero, 8531, 5752, 14).unwrap();
+        assert!(polys.iter().all(|p| p.coords.iter().all(|&(x, y)| x.is_finite() && y.is_finite())));
+    }
+
+    /// A gzip stream of `n` zero bytes (what a gzip bomb inflates to).
+    fn gzip_zeros(n: usize) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let zeros = vec![0u8; 1 << 20];
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(zeros.len());
+            enc.write_all(&zeros[..k]).unwrap();
+            left -= k;
+        }
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn a_gzip_bomb_is_not_inflated_and_fails_the_tile_decode() {
+        // 64 MiB + 1 byte: one past the cap. The stream comes back as it
+        // came, and a gzip stream is no PBF (0x1f: field 3, wire type 7).
+        let bomb = gzip_zeros((64 << 20) + 1);
+        assert!(bomb.len() < 1 << 20, "a bomb is small: {} bytes", bomb.len());
+        let out = maybe_gunzip(&bomb);
+        assert_eq!(out.len(), bomb.len(), "inflated {} bytes past the cap", out.len());
+        assert!(extract_buildings_from_pbf(&out, 8531, 5752, 14).is_err());
+        assert!(decode_buildings_to_geojson(&[bomb], &[8531], &[5752], 14).unwrap().contains("\"features\":[]"));
+    }
+
+    #[test]
+    fn gunzip_stops_one_byte_past_its_limit() {
+        let gz = gzip_zeros(1000);
+        assert_eq!(gunzip_capped(&gz, 1000), vec![0u8; 1000], "exactly the limit inflates");
+        assert_eq!(gunzip_capped(&gz, 999), gz, "one byte over: returned as it came");
+        // A real tile, gzipped, still inflates.
+        let tile = building_tile(&[(12.0, vec![exterior(1024, 1024, 3072, 3072)])]);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, &tile).unwrap();
+        assert_eq!(maybe_gunzip(&enc.finish().unwrap()), tile);
+        assert_eq!(MAX_GUNZIP_BYTES, 64 << 20);
     }
 
     #[test]

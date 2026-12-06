@@ -754,3 +754,52 @@ fn a_stalled_upstream_cannot_hold_a_tile_past_one_repair_deadline() {
     assert!(err.lines().any(|l| l == "[Stats] Tiles: 1/2 OK (50.0% success)"), "{err}");
     assert_eq!(read_abt(&abt, 64)[50], -9999, "unrepaired: void");
 }
+
+/// `job` with `tiles[0].filename` replaced by `name` (and, with `repair`, a
+/// `repair_source_tiles` list naming the tile the job covers).
+fn with_filename(job: &Path, name: &str, repair: bool) {
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(job).unwrap()).unwrap();
+    v["tiles"][0]["filename"] = serde_json::json!(name);
+    if repair {
+        v["repair_source_tiles"] = serde_json::json!([[12, lon2tx(8.5, 12), lat2ty(47.0, 12)]]);
+    }
+    std::fs::write(job, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+#[test]
+fn an_output_filename_that_is_not_a_plain_name_refuses_the_job() {
+    // The name is joined onto output_dir: `../x.abt` wrote (and on a failed
+    // run deleted) a file outside it, an absolute name anywhere at all.
+    let port = serve("200 OK", "image/png", terrarium_png_100m());
+    for repair in [false, true] {
+        let abs_dir = tempfile::tempdir().unwrap();
+        let abs = abs_dir.path().join("escape.abt").to_string_lossy().into_owned();
+        for name in ["../escape.abt", "..", ".", "", "sub/x.abt", "..\\escape.abt", "a\\b.abt",
+                     &abs, "C:escape.abt", "C:\\escape.abt", "tile.abt:stream", "x/../y.abt"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (job, _) = write_job(dir.path(), port, 1);
+            with_filename(&job, name, repair);
+
+            let msg = format!("{:#}", run_download(&job).expect_err(name));
+            assert!(msg.contains(&format!("tiles[0].filename {name:?} is not a plain file name")),
+                    "{name:?} (repair {repair}): {msg}");
+            assert!(!dir.path().join("escape.abt").exists(), "{name:?} escaped output_dir");
+            assert_eq!(abt_files(&dir.path().join("out")), Vec::<String>::new(), "{name:?}");
+        }
+        assert!(!Path::new(&abs).exists(), "an absolute name was written");
+    }
+}
+
+#[test]
+fn the_consumers_tile_names_are_plain_file_names() {
+    // The plugin's names (`aether-plan/1`: tile_N{lat:.2}E{lon:.2}_{res}m.abt),
+    // negative coordinates and dots included, run as before.
+    let port = serve("200 OK", "image/png", terrarium_png_100m());
+    for name in ["tile_N47.50E8.00_10m.abt", "tile_N-33.25E-70.50_30m.abt", "t.abt", "tile 1.abt"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (job, _) = write_job(dir.path(), port, 1);
+        with_filename(&job, name, false);
+        run_download(&job).unwrap_or_else(|e| panic!("{name:?}: {e:#}"));
+        assert_eq!(abt_files(&dir.path().join("out")), vec![name.to_string()]);
+    }
+}
