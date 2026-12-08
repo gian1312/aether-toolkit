@@ -10,6 +10,7 @@
     "schema_version": { "type": "integer", "const": 1, "description": "Manifest schema version." },
     "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$", "description": "Semantic version X.Y.Z of the release." },
     "released_at": { "type": "string", "format": "date", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "Release date YYYY-MM-DD (UTC), not a timestamp." },
+    "sequence": { "type": "integer", "minimum": 1, "maximum": 9007199254740991, "description": "Optional rollback guard (CONTRACT.md section 11.2, changelog 53): UTC time in whole seconds when the manifest was assembled, written after released_at and covered by the signature. A JSON integer 1 ... 2^53-1, never a boolean or a string. Absent in manifests of engine 0.5.2 and older. Plugins >= 0.4.5 refuse a verified manifest whose sequence is lower than the highest they remember, or absent while one is remembered; every new release's sequence must exceed the published one's." },
     "changelog_url": { "type": "string", "format": "uri" },
     "eula_url": { "type": "string", "format": "uri" },
     "min_plugin_version": { "type": "string", "description": "Minimum plugin version for these assets (advisory: the plugin warns)." },

@@ -1668,6 +1668,35 @@ crates in this workspace (`aether_converter`, `aether_export`,
 >    GeoJSON and writes a `filename` with a path wherever it points. Nothing
 >    to parse; a consumer that must not meet a hostile server or job file
 >    requires 0.2.15.
+> 53. **Release manifest field `sequence`: a rollback guard (§11, §11.2,
+>    `schemas/release_manifest.schema.json`; additive, `schema_version` stays
+>    1; release manifests after engine 0.5.2, Waveshed QGIS plugin 0.4.5;
+>    2026-12-08).** Motivation: the signature of §11.1 proves who made a
+>    manifest, not that it is the newest; anyone able to write the bucket or
+>    the relay could serve an old, validly signed manifest and move users
+>    back to an engine with known defects. (a) **The field.** Top-level
+>    `sequence`, optional: the UTC time in whole seconds when
+>    `make_manifest.py` assembles the manifest, written right after
+>    `released_at`; a JSON integer `1` … 9007199254740991 (`2^53 − 1`), never
+>    a boolean or a string; covered by the signature like every other byte.
+>    (b) **Producer.** Every new release's `sequence` must exceed the
+>    published one's (checked before signing); the publish step replaces
+>    `manifests/latest.json` only with a manifest of higher `sequence`. An
+>    old manifest must never be copied back over `manifests/latest.json`; to
+>    withdraw a release, publish a newer one. (c) **Consumer.** The plugin
+>    from 0.4.5 on remembers, per QGIS profile, the highest `sequence` of a
+>    manifest whose signature verified, and refuses — nothing downloaded,
+>    the installed engine kept — a verified manifest whose `sequence` is
+>    lower, or absent while one is remembered; equal or higher is accepted;
+>    with nothing remembered it accepts as before. A malformed `sequence`
+>    makes the manifest malformed. **Who is affected:** the release pipeline
+>    and whoever publishes or restores `manifests/latest.json` by hand.
+>    Manifests of engine 0.5.2 and older carry no `sequence` and stay valid;
+>    plugins 0.4.0 – 0.4.4 and the waveshed.io relay ignore it. **Old
+>    behaviour:** any validly signed manifest was accepted, an older one
+>    included, and could roll an installation back. **New behaviour:** a
+>    plugin ≥ 0.4.5 that has seen a `sequence` refuses any manifest older
+>    than it.
 
 > **Version note (verified against source):** the task that commissioned this
 > contract referred to "engine 0.4.x", but the engine's own
@@ -4336,6 +4365,7 @@ downloads page.
   "schema_version": 1,
   "version": "0.4.7",                       // engine semver (== aether_core Cargo version)
   "released_at": "2026-10-01",              // release DATE, YYYY-MM-DD (UTC)
+  "sequence": 1790847000,                   // optional; UTC seconds at assembly, rollback guard (§11.2)
   "changelog_url": "https://waveshed.io/downloads#changelog", // optional
   "eula_url": "https://waveshed.io/legal/aether-engine-eula.md", // optional
   "min_plugin_version": "0.1.0",            // optional; plugin warns if older
@@ -4362,6 +4392,7 @@ downloads page.
 | `schema_version` | int | yes | `1`. Bump on breaking manifest changes. |
 | `version` | string | yes | Semver `X.Y.Z` of the release. |
 | `released_at` | string | yes | Release **date** `YYYY-MM-DD` (not a timestamp). The licence Worker derives a free key's `epoch_from` from it. |
+| `sequence` | int | no | Rollback guard (§11.2, changelog 53): the UTC time in whole seconds when `make_manifest.py` assembled the manifest, written right after `released_at`. A JSON integer `1` … `2^53 − 1` (9007199254740991), never a boolean or a string; anything else makes the manifest malformed. Absent in manifests of engine 0.5.2 and older, which stay valid; `schema_version` stays `1`. |
 | `changelog_url` | string | no | |
 | `eula_url` | string | no | Overrides the plugin's default EULA URL. |
 | `min_plugin_version` | string | no | Plugin warns when it is older (advisory). |
@@ -4402,6 +4433,36 @@ Every release from the first signed engine release on also publishes
   rule read the version from the unsigned manifest itself, so anyone able to
   write the manifest could name 0.4.7 and skip the signature. It is gone, and
   consumers must not bring such a rule back.
+
+### 11.2 Rollback guard (`sequence`)
+
+The signature proves who made a manifest, not that it is the newest. Without
+`sequence`, anyone able to write the bucket or the relay could serve an older,
+validly signed manifest and move users back to an engine with known defects.
+`sequence` is part of the signed bytes like every other field (§11.1).
+
+* **Producer.** `make_manifest.py` writes `sequence` right after
+  `released_at`: the UTC time in whole seconds when it assembles the manifest.
+  The release pipeline checks, before signing, that the new `sequence` is
+  greater than the one of the manifest currently published, and the publish
+  step replaces `manifests/latest.json` only with a manifest whose `sequence`
+  is higher than the one it serves (against a manifest without one, of engine
+  0.5.2 or older: a higher `version`). Hence: **never copy an old manifest back
+  over `manifests/latest.json`** — to withdraw a release, publish a newer one.
+* **Consumer** (Waveshed QGIS plugin ≥ 0.4.5). After the signature has
+  verified, the plugin compares `sequence` with the highest one it has
+  remembered for this QGIS profile:
+  * lower than the remembered one, or absent while one is remembered →
+    the manifest is **refused**: nothing is downloaded, the installed engine
+    stays;
+  * equal or higher → accepted;
+  * nothing remembered yet (fresh profile, or only manifests without
+    `sequence` seen so far) → accepted as before.
+
+  A malformed `sequence` (not an integer in `1` … `2^53 − 1`, a boolean, a
+  string) makes the manifest malformed. The plugin remembers the number only
+  from manifests whose signature verified.
+* Plugins 0.4.0 – 0.4.4 and the waveshed.io relay ignore the field.
 
 ---
 
