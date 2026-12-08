@@ -5,6 +5,7 @@
 
 # Scripts whose interpreter cannot tolerate the wrong ending.
 *.sh   text eol=lf
+.githooks/* text eol=lf
 *.bat  text eol=crlf
 *.ps1  text eol=crlf
 
