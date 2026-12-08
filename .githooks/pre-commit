@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# Pre-commit hook: block secrets and sensitive files from entering the repo.
+#
+# Checks what is STAGED (the index), never the working tree:
+#   1. file names that must never be committed (keys, .env / .dev.vars,
+#      wrangler state, databases, vendor key files);
+#   2. ADDED lines that look like a secret (private key blocks, tokens,
+#      hex seeds next to a seed/secret/key name, credential assignments).
+#
+# A line that only looks like a secret (a public key, a documented test value)
+# passes when it carries the marker  pragma: allowlist secret  (the same
+# convention as detect-secrets). A file that cannot carry the marker (published
+# test vectors in JSON) is named in .githooks/secret-scan-skip: one extended
+# regex per line, matched against the path from the repository root; the
+# CONTENT of such a file is not scanned, its NAME still is.
+# Deliberate one-off bypass: git commit --no-verify
+# Check the hook itself: .githooks/pre-commit --self-test
+# Audit every tracked file once: .githooks/pre-commit --scan-all
+#
+# Nothing here prints a matched value: hits are reported as path:line + rule.
+#
+# What it cannot see (audit 2026-12-05): a secret inside a binary file, a value
+# split over several lines or string literals, a key on the line after its name
+# (YAML block scalar), and anything committed with --no-verify. It is a net for
+# slips, not a control: the secrets themselves stay out of the working trees.
+
+set -u
+set -o pipefail
+export LC_ALL=C
+
+if [ -t 2 ]; then RED=$'\033[0;31m'; YELLOW=$'\033[0;33m'; NC=$'\033[0m'; else RED=; YELLOW=; NC=; fi
+
+# ── 1. File names ─────────────────────────────────────────────
+# Extended regexes, matched case-insensitively against the staged path.
+NAME_RE=(
+    '(^|/)\.env(\.[^/]*)?$'
+    '(^|/)\.dev\.vars(\.[^/]*)?$'
+    '(^|/)\.wrangler/'
+    '(^|/)vendor_keys[^/]*$'
+    '(^|/)keys_issued[^/]*$'
+    '\.key$'
+    '\.pem$'
+    '\.(p12|pfx|jks|keystore)$'
+    '(^|/)id_(rsa|dsa|ecdsa|ed25519)$'
+    '(^|/)api_private_key[^/]*$'
+    '(^|/)api_key\.txt$'
+    '(^|/)local\.ini$'
+    '(^|/)credentials\.json$'
+    '\.(sqlite|sqlite3|db)$'
+    '(^|/)\.envrc$'
+    '(^|/)\.netrc$'
+    '(^|/)secrets?(\.[^/]*)?\.(json|ya?ml|toml|ini|txt)$'
+    '(^|/)rclone\.conf$'
+)
+NAME_WHY=(
+    'environment file'
+    'wrangler local secrets'
+    'wrangler local state'
+    'vendor key file'
+    'issued-keys list'
+    'key file'
+    'PEM key/certificate'
+    'key store'
+    'SSH private key'
+    'API private key'
+    'API key file'
+    'local config with keys'
+    'credentials file'
+    'database file'
+    'direnv file'
+    'netrc credentials'
+    'secrets file'
+    'rclone config with keys'
+)
+# Templates of those files are fine.
+NAME_OK='(^|/)\.(env|dev\.vars)\.(example|sample|template)$'
+
+# ── 2. Added lines ────────────────────────────────────────────
+# RULE_FLAGS: "i" = case-insensitive, "p" = drop obvious placeholders.
+RULE_WHY=(
+    'private key block'
+    'GitHub token'
+    'GitHub fine-grained token'
+    'Slack token'
+    'AWS access key id'
+    'Google API key'
+    'Stripe key'
+    'webhook signing secret'
+    'Paddle API key'
+    'npm token'
+    'registry auth token'
+    'hex value assigned to a seed/secret/private/signing name'
+    'credential assignment'
+    'base64 value assigned to a seed/secret/private/signing name'
+    'bearer token'
+    'S3/R2 secret access key'
+    'OAuth token'
+)
+RULE_FLAGS=( '' '' '' '' '' '' '' '' '' '' 'p' 'ip' 'p' 'ip' 'p' 'p' 'p' )
+RULE_RE=(
+    '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----'
+    'gh[pousr]_[A-Za-z0-9]{36,}'
+    'github_pat_[A-Za-z0-9_]{50,}'
+    'xox[abposr]-[A-Za-z0-9-]{10,}'
+    '(A3T[A-Z0-9]|AKIA|ASIA)[A-Z0-9]{16}'
+    'AIza[0-9A-Za-z_-]{35}'
+    '(sk|rk)_(test|live)_[A-Za-z0-9]{10,}'
+    'whsec_[A-Za-z0-9+/=]{10,}'
+    'pdl_(live|sdbx)_apikey_[A-Za-z0-9_]{20,}'
+    'npm_[A-Za-z0-9]{36}'
+    '_authToken[[:space:]]*=[[:space:]]*[^$[:space:]]'
+    "(seed|secret|private|signing|chain_[ab])[a-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*([a-z_][a-z0-9_.:]*\\()?[\"']?(0x)?[0-9a-f]{32,}"
+    "(CLOUDFLARE_API_TOKEN|CF_API_TOKEN|R2_ACCESS_KEY_ID|R2_SECRET_ACCESS_KEY|AWS_SECRET_ACCESS_KEY|TURNSTILE_SECRET_KEY|AETHER_MASTER_SEED|MANIFEST_SIGNING_KEY|AETHER_LICENSE_SIGNING_KEY|AETHER_V3_CHAIN_[AB]|JWT_SECRET|DATA_ENCRYPTION_KEY|PADDLE_API_KEY|PADDLE_WEBHOOK_SECRET|SUPABASE_SERVICE_ROLE_KEY|IP_HASH_SALT)[\"']?[[:space:]]*[:=][[:space:]]*[\"']?[A-Za-z0-9+/_.=-]{20,}"
+    "(seed|secret|private|signing)[a-z0-9_]*[\"']?[[:space:]]*[:=][[:space:]]*([a-z_][a-z0-9_.:]*\\()?[\"'][A-Za-z0-9+/]{43,}={0,2}[\"']"
+    'Bearer[[:space:]]+[A-Za-z0-9._~+/-]{24,}'
+    "(aws_)?secret_access_key[\"']?[[:space:]]*[:=][[:space:]]*[\"']?[A-Za-z0-9+/]{32,}"
+    "(oauth_token|refresh_token)[\"']?[[:space:]]*[:=][[:space:]]*[\"'][A-Za-z0-9._~+/=-]{20,}[\"']"
+)
+# Values that are references, placeholders or test values, not secrets (rules
+# flagged "p"; matched against the rule's match only, never the whole line).
+PLACEHOLDER='\$\{|\$\(|secrets\.|process\.env|env\.|vars\.|example|change[-_ ]?me|your[-_ ]|placeholder|dummy|redacted|xxxx|x0{20,}|0{24,}|[^A-Za-z0-9]test[-_]'
+ALLOW_MARK='pragma: allowlist secret'
+# Prefix that anchors a pattern in the content field of "path<TAB>line<TAB>content".
+IN_CONTENT=$'^[^\t]*\t[0-9]+\t.*'
+# Never content-scanned: this hook (its rules would describe themselves).
+SKIP_CONTENT='^\.githooks/pre-commit	'
+# Paths from .githooks/secret-scan-skip (see the header), one regex per line.
+SKIP_PATHS=
+skip_file="$(git rev-parse --show-toplevel 2>/dev/null)/.githooks/secret-scan-skip"
+if [ -f "$skip_file" ]; then
+    SKIP_PATHS=$(tr -d '\r' < "$skip_file" | grep -vE '^[[:space:]]*(#|$)' || true)
+fi
+
+# stdin: newline-separated paths. stdout: "path<TAB>why" per blocked path.
+name_hits() {
+    local names i
+    names=$(cat) || return 2
+    [ -z "$names" ] && return 0
+    for i in "${!NAME_RE[@]}"; do
+        printf '%s\n' "$names" | grep -iE -e "${NAME_RE[$i]}" | grep -viE -e "$NAME_OK" \
+            | while IFS= read -r p; do printf '%s\t%s\n' "$p" "${NAME_WHY[$i]}"; done
+    done
+    return 0
+}
+
+# stdin: unified diff (-U0). stdout: "path<TAB>line<TAB>content" per added line.
+added_lines() {
+    awk '
+        /^diff --git / { hdr = 1; file = ""; next }
+        hdr && /^\+\+\+ / {
+            f = substr($0, 5); sub(/^b\//, "", f); sub(/\t$/, "", f); file = f; next
+        }
+        /^@@ / {
+            hdr = 0; n = split($3, a, ","); ln = a[1]; sub(/^\+/, "", ln); ln = ln + 0; next
+        }
+        hdr { next }
+        /^\+/ { if (file != "") print file "\t" ln "\t" substr($0, 2); ln++ }
+    '
+}
+
+# stdin: output of added_lines. stdout: "path:line<TAB>why" per hit.
+content_hits() {
+    local lines i opts
+    lines=$(grep -v -e "$SKIP_CONTENT") || true
+    [ -z "$lines" ] && return 0
+    if [ -n "$SKIP_PATHS" ]; then
+        # Through the environment, not awk -v: -v would eat the backslashes.
+        lines=$(printf '%s\n' "$lines" | SKIP_PATHS="$SKIP_PATHS" awk -F'\t' '
+            BEGIN { n = split(ENVIRON["SKIP_PATHS"], re, "\n") }
+            { for (i = 1; i <= n; i++) if (re[i] != "" && $1 ~ re[i]) next; print }') || true
+        [ -z "$lines" ] && return 0
+    fi
+    # Rules, marker and placeholders are matched in the CONTENT field only,
+    # never in the path (a file under .dev.vars.example is still scanned).
+    for i in "${!RULE_RE[@]}"; do
+        opts=-E; [[ ${RULE_FLAGS[$i]} == *i* ]] && opts=-iE
+        printf '%s\n' "$lines" | grep $opts -e "${IN_CONTENT}(${RULE_RE[$i]})" \
+            | grep -vE -e "${IN_CONTENT}${ALLOW_MARK}" \
+            | while IFS=$'\t' read -r p ln content; do
+                # Placeholder rules: drop the hit only when every match of the
+                # rule in the line is a reference or placeholder VALUE.
+                if [[ ${RULE_FLAGS[$i]} == *p* ]] && ! printf '%s\n' "$content" \
+                        | grep -o $opts -e "${RULE_RE[$i]}" | grep -qviE -e "$PLACEHOLDER"; then
+                    continue
+                fi
+                printf '%s:%s\t%s\n' "$p" "$ln" "${RULE_WHY[$i]}"
+            done
+    done
+    return 0
+}
+
+report() {  # $1 = name hits, $2 = content hits; returns 1 when anything was found
+    local found=0 a b
+    if [ -n "$1" ]; then
+        found=1
+        while IFS=$'\t' read -r a b; do
+            printf '%sBLOCKED%s %s  (%s -- must not be committed)\n' "$RED" "$NC" "$a" "$b" >&2
+        done <<< "$1"
+    fi
+    if [ -n "$2" ]; then
+        found=1
+        while IFS=$'\t' read -r a b; do
+            printf '%sSECRET%s  %s%s%s  (%s)\n' "$RED" "$NC" "$YELLOW" "$a" "$NC" "$b" >&2
+        done <<< "$2"
+    fi
+    if [ $found -ne 0 ]; then
+        printf '\n%sCommit blocked: secrets or sensitive files detected.%s\n' "$YELLOW" "$NC" >&2
+        echo "Remove them from the index (git restore --staged <file>) and keep secrets out of the repo." >&2
+        echo "A line that is not a secret (e.g. a public key) may carry: # $ALLOW_MARK" >&2
+        return 1
+    fi
+    return 0
+}
+
+self_test() {
+    local fails=0 got ghp k32 k64 b64 tok begin diff
+    expect() {  # $1 = description, $2 = expected (hit|clean), $3 = actual output
+        local actual=clean; [ -n "$3" ] && actual=hit
+        if [ "$actual" = "$2" ]; then echo "ok    $1"; else echo "FAIL  $1 (expected $2, got $actual)"; fails=1; fi
+    }
+    names() { printf '%s\n' "$@" | name_hits; }
+    one_line() {  # $1 = path, $2 = added line
+        printf 'diff --git a/%s b/%s\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1 @@\n+%s\n' "$1" "$1" "$1" "$2" \
+            | added_lines | content_hits
+    }
+    # Fake values, assembled at run time so this file holds no literal secret.
+    k32=$(printf '%032d' 7 | tr 0 a); k64="$k32$k32"
+    ghp="gh""p_$(printf '%036d' 1)"
+    b64="$(printf '%043d' 3 | tr 0 Q)="; tok=$(printf '%040d' 5 | tr 0 Z)
+    begin='-----''BEGIN'
+
+    for n in .env web/.env.local workers/.dev.vars .wrangler/state/v3/d1/db.sqlite \
+             config/vendor_keys.json "keys_issued 2026.csv" "my key.pem" a/license.key \
+             cert.pfx id_ed25519 api_private_key.bin data/runs.db \
+             .envrc web/.envrc .netrc secrets.json config/secret.prod.yaml ops/rclone.conf; do
+        expect "name blocked: $n" hit "$(names "$n")"
+    done
+    for n in api/.env.example web/.dev.vars.example README.md src/key.ts id_ed25519.pub docs/keys.md \
+             src/secrets.ts docs/secrets.md web/src/lib/secrets/index.ts my-secrets-notes.json; do
+        expect "name allowed: $n" clean "$(names "$n")"
+    done
+
+    expect "PEM private key"          hit   "$(one_line k.txt "$begin PRIVATE KEY-----")"
+    expect "OpenSSH private key"      hit   "$(one_line k.txt "$begin OPENSSH PRIVATE KEY-----")"
+    expect "encrypted private key"    hit   "$(one_line k.txt "$begin ENCRYPTED PRIVATE KEY-----")"
+    expect "public key block"         clean "$(one_line k.txt "$begin PUBLIC KEY-----")"
+    expect "GitHub token"             hit   "$(one_line ci.yml "token: $ghp")"
+    expect "vendor seed (JSON)"       hit   "$(one_line keys.json "  \"master_seed\": \"$k32\",")"
+    expect "seed env assignment"      hit   "$(one_line run.ps1 "\$env:AETHER_MASTER_SEED = '$k32'")"
+    expect "chain secret (toml)"      hit   "$(one_line w.toml "AETHER_V3_CHAIN_A = \"$k64\"")"
+    expect "R2 secret (yaml)"         hit   "$(one_line ci.yml "  R2_SECRET_ACCESS_KEY: $k64")"
+    expect "Turnstile secret"         hit   "$(one_line .dev.vars.example "TURNSTILE_SECRET_KEY=0x4AAAAAAA${k32}")"
+    expect "public key assignment"    clean "$(one_line w.toml "AETHER_PUBLIC_KEY = \"$k64\"")"
+    expect "secret from CI context"   clean "$(one_line ci.yml '  R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}')"
+    expect "secret from env"          clean "$(one_line a.ts 'const k = JWT_SECRET = process.env.JWT_SECRET_VALUE_FROM_ENV')"
+    expect "placeholder value"        clean "$(one_line .env.example 'JWT_SECRET=change-me-in-production-please')"
+    expect "real secret in a template" hit  "$(one_line api/.env.example "JWT_SECRET=$k64")"
+    expect "placeholder word beside a real value" hit "$(one_line .env.example "R2_SECRET_ACCESS_KEY=$k64  # example")"
+    expect "test value in a test"     clean "$(one_line h.test.ts "  TURNSTILE_SECRET_KEY: 'test-turnstile-secret-value',")"
+    expect "Turnstile test secret"    clean "$(one_line .dev.vars.example "TURNSTILE_SECRET_KEY=1x$(printf '%031d' 0)AA")"
+    expect "signing key, no marker"   hit   "$(one_line k.py "MANIFEST_SIGNING_KEY = \"$k64\"")"
+    expect "signing key, allowlisted" clean "$(one_line k.py "MANIFEST_SIGNING_KEY = \"$k64\"  # $ALLOW_MARK")"
+    expect "name mentioned in docs"   clean "$(one_line README.md 'Set TURNSTILE_SECRET_KEY with wrangler secret put.')"
+    expect "seed behind 0x"           hit   "$(one_line k.py "MASTER_SEED = 0x$k64")"
+    expect "seed through fromhex"     hit   "$(one_line k.py "signing = bytes.fromhex('$k64')")"
+    expect "seed through hex::decode" hit   "$(one_line k.rs "let seed = hex::decode(\"$k64\").unwrap();")"
+    expect "base64 signing key"       hit   "$(one_line k.py "signing_key = \"$b64\"")"
+    expect "base64 public value"      clean "$(one_line p.json "      \"integrity\": \"sha512-$b64\",")"
+    expect "IP hash salt"             hit   "$(one_line .dev.vars.example "IP_HASH_SALT=$k32")"
+    expect "bearer token"             hit   "$(one_line d.sh "curl -H \"Authorization: Bearer $tok\" https://api.example.org/v4")"
+    expect "bearer from a variable"   clean "$(one_line d.sh 'curl -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" https://x')"
+    expect "bearer from CI context"   clean "$(one_line ci.yml '  Authorization: Bearer ${{ secrets.TOKEN }}')"
+    expect "bearer in docs"           clean "$(one_line d.md 'Send `Authorization: Bearer <your token>` with each call.')"
+    expect "AWS credentials file"     hit   "$(one_line c.ini "aws_secret_access_key = $tok")"
+    expect "rclone secret"            hit   "$(one_line r.txt "secret_access_key = $tok")"
+    expect "wrangler OAuth token"     hit   "$(one_line default.toml "oauth_token = \"$tok\"")"
+    expect "token read from a call"   clean "$(one_line a.py 'refresh_token = session.get_refresh_token_for_account(account)')"
+
+    # Path with spaces, a content line that starts with "++", line numbers, binary files.
+    diff=$(printf 'diff --git a/docs/my notes.md b/docs/my notes.md\n--- a/docs/my notes.md\n+++ b/docs/my notes.md\t\n@@ -3,0 +4,3 @@\n+++i;\n+fine\n+%s\nBinary files a/x.bin and b/x.bin differ\n' "$ghp")
+    got=$(printf '%s\n' "$diff" | added_lines | content_hits)
+    expect "path with spaces reported" hit "$got"
+    if [ "$got" = "docs/my notes.md:6	GitHub token" ]; then echo "ok    exact path:line"; else echo "FAIL  exact path:line (got: $got)"; fails=1; fi
+    if [ "$(one_line .githooks/pre-commit "token: $ghp")" = "" ]; then echo "ok    hook itself not scanned"; else echo "FAIL  hook itself scanned"; fails=1; fi
+
+    # The skip list: content of a listed path is not scanned, other paths and
+    # the file-name rules are unaffected. The repository's own list is set aside.
+    local saved_skip=$SKIP_PATHS
+    SKIP_PATHS=$'^tests/vectors/.*\\.json$\n^docs/rfc8032\\.md$'
+    expect "skip list: listed path"       clean "$(one_line tests/vectors/v3.json "  \"master_seed\": \"$k32\",")"
+    expect "skip list: second pattern"    clean "$(one_line docs/rfc8032.md "seed = $k64")"
+    expect "skip list: other path"        hit   "$(one_line tests/vectors/v3.json.py "master_seed = \"$k32\"")"
+    expect "skip list: unlisted folder"   hit   "$(one_line src/vectors/v3.json "  \"master_seed\": \"$k32\",")"
+    expect "skip list: names still checked" hit "$(names tests/vectors/vendor_keys.json)"
+    SKIP_PATHS=
+    expect "skip list empty: scanned"     hit   "$(one_line tests/vectors/v3.json "  \"master_seed\": \"$k32\",")"
+    SKIP_PATHS=$saved_skip
+
+    if report "$(names config/vendor_keys.json)" "" 2>/dev/null; then echo "FAIL  report exit status"; fails=1; else echo "ok    report blocks"; fi
+    if report "" "" 2>/dev/null; then echo "ok    report passes clean"; else echo "FAIL  report on clean input"; fails=1; fi
+
+    [ $fails -eq 0 ] && echo "self-test passed" || echo "SELF-TEST FAILED"
+    return $fails
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+    self_test
+    exit $?
+fi
+
+# --scan-all: the same rules over every file tracked at HEAD (a one-off audit).
+if [ "${1:-}" = "--scan-all" ]; then
+    empty_tree=$(git hash-object -t tree /dev/null) || exit 1
+    name_out=$(git ls-files -z | tr '\0' '\n' | name_hits) || exit 1
+    content_out=$(git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv -U0 "$empty_tree" HEAD \
+                  | added_lines | content_hits) || exit 1
+    report "$name_out" "$content_out"
+    exit $?
+fi
+
+# Fail closed: if git cannot say what is staged, nothing is committed.
+staged=$(git diff --cached --name-only -z --diff-filter=ACMR | tr '\0' '\n') || {
+    echo "pre-commit: cannot list the staged files; commit blocked." >&2; exit 1; }
+[ -z "$staged" ] && exit 0
+name_out=$(printf '%s\n' "$staged" | name_hits) || {
+    echo "pre-commit: file name check failed; commit blocked." >&2; exit 1; }
+added=$(git -c core.quotePath=false diff --cached --no-color --no-ext-diff --no-textconv -U0 --diff-filter=ACMR \
+        | added_lines) || {
+    echo "pre-commit: cannot read the staged changes; commit blocked." >&2; exit 1; }
+content_out=$(printf '%s\n' "$added" | content_hits) || {
+    echo "pre-commit: content check failed; commit blocked." >&2; exit 1; }
+
+report "$name_out" "$content_out"
