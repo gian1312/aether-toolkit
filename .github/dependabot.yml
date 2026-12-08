@@ -1,0 +1,15 @@
+# Dependabot: security fixes for the Rust crates only. Routine version bumps
+# are off (limit 0); a pull request for a known vulnerability still comes,
+# because security updates have their own limit. They need "Dependabot alerts"
+# and "Dependabot security updates" switched on in the repository settings.
+#
+# Cargo.lock is committed and the engine release builds these crates with
+# --locked from a pinned commit of this repository, so a merged fix reaches a
+# release only after the pin in the engine repository moves.
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
