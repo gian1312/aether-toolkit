@@ -1633,8 +1633,8 @@ crates in this workspace (`aether_converter`, `aether_export`,
 >    on a store of two zooms or with an unreadable file.
 > 52. **Converter hardening against hostile tile servers and job files
 >    (§1.2, §9b; additive for every input a legitimate server or consumer
->    sends; `aether_converter` after 0.2.14, version not yet bumped;
->    2026-12-06).** Security re-audit findings E2–E6 and C-14. No job-JSON
+>    sends; `aether_converter` 0.2.15 — written 2026-12-06, version bumped
+>    2026-12-08).** Security re-audit findings E2–E6 and C-14. No job-JSON
 >    field, marker line, exit code or `.abt` byte changes for any input that
 >    worked before. (a) **Response size.** A tile or building-PBF response
 >    body may be at most 64 MiB (real tiles are below ~4 MB): a declared
@@ -1660,7 +1660,14 @@ crates in this workspace (`aether_converter`, `aether_export`,
 >    non-finite coordinate or height is left out — the output was `inf`/`NaN`,
 >    not JSON. (f) **Output names.** `tiles[].filename` must be a plain file
 >    name (§9b `SubTileSpec`; `schemas/download_job.schema.json` carries the
->    rule as a `pattern`); `../x.abt` wrote outside `output_dir`.
+>    rule as a `pattern`); `../x.abt` wrote outside `output_dir`. **Gate**
+>    on `aether_converter` 0.2.15 (§1.5): an older build has none of (a) –
+>    (f) — it reserves a declared length and buffers a body without limit,
+>    inflates a gzip without limit, follows a redirect from `https` to
+>    `http`, allocates any tile edge, writes `inf`/`NaN` into the building
+>    GeoJSON and writes a `filename` with a path wherever it points. Nothing
+>    to parse; a consumer that must not meet a hostile server or job file
+>    requires 0.2.15.
 
 > **Version note (verified against source):** the task that commissioned this
 > contract referred to "engine 0.4.x", but the engine's own
@@ -2604,6 +2611,7 @@ Known capability gates consumers rely on:
 | `download` seam filter and its job field `seam_filter` — a Terrarium mosaic seam's samples become voids the parent fill fills (§9b, changelog 49; older builds ignore the field and write the seam into the `.abt` as terrain, e.g. −9,300 m at 10°E) — with the informational `[Stats] Backfill:` line and the per-tile `[Backfill]` lines in `AETHER_DIAG_FILE` (§1.2; older builds print neither) | `aether_converter 0.2.13` |
 | The converter's peak resident memory: `[Stats] Peak RSS: <mb> MB (RAM budget <m> MB)` once per CLI `download` pass (a repair's without the budget), in the `[Stats]` block before the cache lines and kept in `AETHER_DIAG_FILE` with it, and `, peak rss <mb> MB` at the end of `ingest`'s `[Rust] run:` line (§1.2, changelog 50; informational, not parsed — nothing to gate; older builds print neither) | `aether_converter 0.2.13` |
 | `download` and batch `ingest` job field `buildings_pbf_list` — only the building tiles a list file names are read from `buildings_pbf_dir` (the caller's store, never listed), and the list file is their ready signal (§9a, §9b, changelog 51; older builds ignore the field: they decode the whole `buildings_pbf_dir` — the store, every file — without waiting for the list: a batch at launch, a download after its terrain, a repair before its burn; slow, and a store holding two zooms or an unreadable file fails the run) | `aether_converter 0.2.14` |
+| Hardening against hostile tile servers and job files — tile and building-PBF bodies capped at 64 MiB (declared or streamed), gzip inflation capped at 64 MiB, no redirect from `https` to non-`https`, tile edges over 4096 px refused before allocation, `tiles[].filename` a plain file name, no `inf`/`NaN` in the WASM building GeoJSON (§1.2, §9b, changelog 52; no field, line or byte changes for legitimate input — nothing to parse; older builds reserve a declared `Content-Length` up front (10^15 aborts the process) and buffer bodies and gzip output without limit, follow `https` → `http` redirects, allocate any tile edge, and write a `filename` such as `../x.abt` outside `output_dir`) | `aether_converter 0.2.15` |
 
 ---
 
