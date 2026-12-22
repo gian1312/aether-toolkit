@@ -31,9 +31,16 @@ struct Instant(f64);
 #[cfg(target_arch = "wasm32")]
 impl Instant {
     fn now() -> Self { Self(js_sys::Date::now()) }
-    fn elapsed(&self) -> std::time::Duration {
-        std::time::Duration::from_secs_f64((js_sys::Date::now() - self.0) / 1000.0)
-    }
+    fn elapsed(&self) -> std::time::Duration { wall_elapsed(self.0, js_sys::Date::now()) }
+}
+
+/// The time between two readings of `Date.now()`, in ms. That is the wall
+/// clock, and a system may set it back while a run is under way (time sync, a
+/// machine that wakes up); `from_secs_f64` panics on a negative duration, which
+/// ended the run in a trap the page reported as "out of memory" (2026-12-22).
+#[cfg(any(test, target_arch = "wasm32"))]
+fn wall_elapsed(start_ms: f64, now_ms: f64) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(((now_ms - start_ms) / 1000.0).max(0.0))
 }
 #[cfg(feature = "native")]
 use sysinfo::{Disks, System};
@@ -5843,6 +5850,13 @@ pub async fn run_download_mem(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wall_clock_set_back_during_a_run_counts_as_no_time() {
+        assert_eq!(wall_elapsed(1_000.0, 2_500.0), std::time::Duration::from_millis(1_500));
+        assert_eq!(wall_elapsed(61_000.0, 1_000.0), std::time::Duration::ZERO);
+        assert_eq!(wall_elapsed(f64::NAN, 1_000.0), std::time::Duration::ZERO);
+    }
 
     #[test]
     fn a_missing_output_opened_for_its_write_is_an_error_naming_it() {
