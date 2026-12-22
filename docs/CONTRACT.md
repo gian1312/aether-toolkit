@@ -1697,6 +1697,31 @@ crates in this workspace (`aether_converter`, `aether_export`,
 >    included, and could roll an installation back. **New behaviour:** a
 >    plugin ≥ 0.4.5 that has seen a `sequence` refuses any manifest older
 >    than it.
+> 54. **`download` job `sea_pbf_template`: real sea at 0 m (§9b; additive;
+>    in-memory/WASM downloader only; `aether_converter` 0.2.16;
+>    2026-12-22).** Motivation: AWS Terrarium carries the sea floor — at
+>    every zoom up to 10, and from 11 on in some seas — and a run that takes
+>    it for ground sees no sea: from a 491 m summit on Okinawa 12 % of the
+>    sea within 58 km was in sight instead of 66 %. The heights cannot tell
+>    sea from land below sea level (the Dead Sea, Death Valley, the Dutch
+>    polders), the map can. (a) **The field.** Optional URL template
+>    (`{z}`/`{x}`/`{y}`) of vector tiles in the OpenMapTiles schema. With it,
+>    a source sample below 0 m becomes 0 m when an `ocean` polygon of the
+>    layer `water` reaches it and no `lake` polygon does, **before** samples
+>    are averaged into cells (*Sea level* in §9b). A void sample there is sea
+>    as well. (b) **Requests.** Only a terrain tile with something below 0 m
+>    asks for a vector tile; one of zoom `z − 2` (at least 6, at most `z`)
+>    serves up to 16 of them, is asked for at most three times and goes
+>    through `fetch_fn` like every source tile. One that cannot be read
+>    leaves its terrain as the source has it. (c) **WASM progress.** One call
+>    `(3, read, needed)` at the end of `download_terrain`, only when a vector
+>    tile was needed: fewer read than needed means some sea still has the
+>    source's floor, so such a result is not worth caching. (d) The CLI
+>    `download` refuses a job carrying the field, as it does `fetch_bounds`:
+>    `sea_pbf_template is not supported by the file-based download path …`.
+>    **Without the field** nothing changes: same requests, same bytes, same
+>    progress calls. Consumer: the waveshed.io web pipeline, for jobs on AWS
+>    Terrarium (its Mapterhorn jobs need none: that sea is 0 m).
 
 > **Version note (verified against source):** the task that commissioned this
 > contract referred to "engine 0.4.x", but the engine's own
@@ -2641,6 +2666,7 @@ Known capability gates consumers rely on:
 | The converter's peak resident memory: `[Stats] Peak RSS: <mb> MB (RAM budget <m> MB)` once per CLI `download` pass (a repair's without the budget), in the `[Stats]` block before the cache lines and kept in `AETHER_DIAG_FILE` with it, and `, peak rss <mb> MB` at the end of `ingest`'s `[Rust] run:` line (§1.2, changelog 50; informational, not parsed — nothing to gate; older builds print neither) | `aether_converter 0.2.13` |
 | `download` and batch `ingest` job field `buildings_pbf_list` — only the building tiles a list file names are read from `buildings_pbf_dir` (the caller's store, never listed), and the list file is their ready signal (§9a, §9b, changelog 51; older builds ignore the field: they decode the whole `buildings_pbf_dir` — the store, every file — without waiting for the list: a batch at launch, a download after its terrain, a repair before its burn; slow, and a store holding two zooms or an unreadable file fails the run) | `aether_converter 0.2.14` |
 | Hardening against hostile tile servers and job files — tile and building-PBF bodies capped at 64 MiB (declared or streamed), gzip inflation capped at 64 MiB, no redirect from `https` to non-`https`, tile edges over 4096 px refused before allocation, `tiles[].filename` a plain file name, no `inf`/`NaN` in the WASM building GeoJSON (§1.2, §9b, changelog 52; no field, line or byte changes for legitimate input — nothing to parse; older builds reserve a declared `Content-Length` up front (10^15 aborts the process) and buffer bodies and gzip output without limit, follow `https` → `http` redirects, allocate any tile edge, and write a `filename` such as `../x.abt` outside `output_dir`) | `aether_converter 0.2.15` |
+| `download` job field `sea_pbf_template` — real sea at 0 m (§9b, changelog 54; in-memory/WASM downloader only, the CLI refuses it; older builds ignore the field and keep the source's sea floor) — with the WASM progress call `(3, read, needed)` | `aether_converter 0.2.16` |
 
 ---
 
@@ -3754,6 +3780,7 @@ Authority: `crates/aether_converter/src/download.rs` (`DownloadJob` / `SubTileSp
 | `buildings_pbf_wait_s` | number? | optional | Additive, changelog 45, ≥ 0.2.10. Seconds the post-pass waits for `buildings_pbf_ready` — or, ≥ 0.2.14, for the `buildings_pbf_list` file (changelog 51) — counted from its first look; absent or `null` → **1800**. Must be 0 … 86400, else the job fails before any request: `buildings_pbf_wait_s must be a number of seconds from 0 to 86400, got <v>`. Read only together with `buildings_pbf_ready` or `buildings_pbf_list` (alone it changes nothing). |
 | `buildings_pbf_list` | string? | optional | Additive, changelog 51, `aether_converter` ≥ 0.2.14 (older builds ignore it and burn the whole `buildings_pbf_dir` as they find it after the terrain, without waiting: gate on §1.5). The **absolute** path of a UTF-8 text file naming, one per line, the building tile files of `buildings_pbf_dir` the post-pass burns (`{z}_{x}_{y}.pbf`, no directory part): only those files are read — the directory is never listed, so it may be a store of far more tiles. The file is also the **ready signal**: the post-pass waits for it exactly as for `buildings_pbf_ready`'s marker (same lines, `buildings_pbf_wait_s`, timeout), then reads it and decodes the listed tiles. Requires `buildings_pbf_dir`, which must **exist when the job starts**; excludes `buildings_pbf_ready`. CLI `download` full runs **and repair jobs** — a repair honours the list exactly as a first pass (selection, wait, errors; it ignores only the marker); the in-memory/WASM downloaders ignore it. Rules, lines and messages: *Building tiles named by a list* below and §9a. |
 | `fetch_bounds` | object? | optional | `{south, north, west, east}` in degrees (additive, 2026-09-05). Only source tiles intersecting it are fetched/decoded; every pixel outside keeps the `-9999` void pre-fill. Output grid, geometry and `.abt` layout unchanged — this trims the fetch set, nothing else. **In-memory downloader only**: the file-based `download` CLI rejects jobs carrying it (`fetch_bounds is not supported by the file-based download path …`), because its sparse writer would read skipped rows as 0 m sea level. Callers pass the area they actually need, inflated ≥ 2 % (covers the engine's own 1 % bounds margin). |
+| `sea_pbf_template` | string? | optional | Additive, changelog 54, `aether_converter` ≥ 0.2.16 (older builds ignore it: gate on §1.5). URL template (`{z}`/`{x}`/`{y}`) of vector tiles in the OpenMapTiles schema whose layer `water` says where the sea is; real sea then reads as 0 m — see *Sea level* below. **In-memory downloader only**: the file-based `download` CLI rejects jobs carrying it (`sea_pbf_template is not supported by the file-based download path …`), so that no caller takes its sea for level when it is not. |
 | `tiles` | array of `SubTileSpec` | **required** | One entry per output `.abt`. |
 | `tile_deadline_s` | number? | optional | Additive, changelog 28, `aether_converter` ≥ 0.2.6. Wall-clock cap per source tile, in seconds, across all its attempts, back-offs and `Retry-After` waits; absent → **20** (changelog 30; was 60). At expiry the tile stops as a `timeout` failure and goes to the parent fill (`[Degraded] … reason=timeout` when an ancestor fills it). Must be a positive number ≤ 86400, else the job fails `tile_deadline_s must be a positive number of seconds, got <v>` before any request. CLI `download` only; the in-memory downloaders ignore it. |
 | `repair_source_tiles` | array of `[z, x, y]`? | optional | Additive, changelog 28, `aether_converter` ≥ 0.2.6 (gate on `--version`, §1.5: older builds ignore the field and download the whole job). Fetch **only** these source tiles and patch them into the job's **existing** `.abt` files — see *Repair jobs* below. |
@@ -3828,6 +3855,22 @@ classifier as the tally: `timeout`, `connect`, `http_<code>` (any status),
 `decode`, `other`. This table describes the file-based CLI `download`; the
 in-memory/WASM downloaders never fill a failed tile from parents, so for them
 every failure is the last row.
+
+**Sea level (`sea_pbf_template`, changelog 54, `aether_converter` ≥ 0.2.16).**
+A source sample below 0 m becomes 0 m when an `ocean` polygon (layer `water` of
+the vector tiles, class `ocean`, drawn from OpenStreetMap's coastline) *reaches*
+it and no `lake` polygon does. A polygon reaches a sample when it holds the
+sample's centre (all rings of a feature together, even-odd) or its outline runs
+through the sample: a shore sample is part sea, and the source averages the sea
+floor into it. The lake half is for the Caspian (−28 m), which OpenStreetMap maps
+as both. Other classes (`river`, `dock`, …) decide nothing. Samples at or above
+0 m are never touched, so an outdated coastline cannot flatten land, and a sample
+the source left void at sea becomes 0 m too. The rule works on source samples:
+applied to finished cells, a shore cell would keep its share of the sea floor.
+The vector tile of a terrain tile `z/x/y` is its ancestor at zoom
+`min(z, max(6, z − 2))`. The web page draws and reads single terrain tiles with
+the same rule; `tests/test_sea.rs` here and `sea-level.test.ts` there pin the
+same masks of the same two real tiles.
 
 **Seam filter (`seam_filter`, changelog 49, `aether_converter` ≥ 0.2.13).**
 A tile service's mosaic can blend its nodata into the valid samples beside a

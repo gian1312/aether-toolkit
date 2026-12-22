@@ -97,7 +97,7 @@ pub struct CanopyExtractStats {
 ///
 /// Walks the `tags` key/value index pairs against the layer dictionaries, the
 /// same way `mvt::resolve_height_detailed` reads a building's height.
-fn feature_class<'a>(feature: &Feature, layer: &'a Layer) -> Option<&'a str> {
+pub(crate) fn feature_class<'a>(feature: &Feature, layer: &'a Layer) -> Option<&'a str> {
     let mut i = 0;
     while i + 1 < feature.tags.len() {
         let key_idx = feature.tags[i] as usize;

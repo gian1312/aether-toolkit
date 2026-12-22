@@ -269,7 +269,7 @@ pub(crate) fn decode_rings(cmds: &[u32], extent: u32, tile_x: u32, tile_y: u32, 
 }
 
 #[inline]
-fn zigzag(n: u32) -> i32 {
+pub(crate) fn zigzag(n: u32) -> i32 {
     ((n >> 1) as i32) ^ -((n & 1) as i32)
 }
 

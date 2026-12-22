@@ -121,6 +121,20 @@ pub struct DownloadJob {
     /// read as 0 m sea level instead of void.
     #[serde(default)]
     pub fetch_bounds: Option<FetchBounds>,
+    /// URL template (`{z}`/`{x}`/`{y}`) of vector tiles in the OpenMapTiles
+    /// schema whose layer `water` says where the sea is (additive, CONTRACT
+    /// §9b, changelog 54; `aether_converter` 0.2.16). With it every source
+    /// sample below 0 m that an `ocean` polygon reaches, and no `lake`, reads
+    /// as 0 m before the samples are averaged into cells ([`crate::sea`]):
+    /// AWS Terrarium carries the sea floor. Only tiles with something below
+    /// 0 m cost a request. A vector tile that cannot be read leaves its
+    /// terrain as the source has it; the caller learns how many through
+    /// progress phase 3.
+    ///
+    /// In-memory downloader only; the file-based `run_download` rejects it
+    /// rather than leave a caller believing its sea is level.
+    #[serde(default)]
+    pub sea_pbf_template: Option<String>,
     /// Source tiles `[z, x, y]` to re-fetch into the job's EXISTING `.abt`
     /// files (additive, CONTRACT §9b, changelog 28; `aether_converter`
     /// 0.2.6+). When present, the CLI `download` fetches only these tiles
@@ -3240,6 +3254,88 @@ fn intersect_fetch_rect(
     }
 }
 
+/// A source tile of an in-memory strip after its decode: `(x, y, (samples, edge))`.
+type DecodedTile = (u32, u32, Result<(Vec<f32>, usize)>);
+
+/// The sea rule ([`crate::sea`]) of one in-memory run with `sea_pbf_template`.
+#[derive(Default)]
+struct SeaStage {
+    /// The vector tiles asked for so far; `None`: it could not be read.
+    polys: std::collections::HashMap<crate::sea::TileId, Option<crate::sea::SeaPolygons>>,
+    /// Samples raised to 0 m.
+    raised: usize,
+}
+
+impl SeaStage {
+    /// The vector tiles these terrain tiles need and no earlier strip asked
+    /// for: one per terrain tile with something below 0 m, each once.
+    fn wanted(&self, zoom: u32, tiles: &[DecodedTile]) -> Vec<crate::sea::TileId> {
+        let mut ids: Vec<_> = tiles
+            .iter()
+            .filter(|(_, _, r)| r.as_ref().is_ok_and(|(g, _)| crate::sea::has_below_zero(g)))
+            .map(|&(x, y, _)| crate::sea::sea_tile_for((zoom, x, y)))
+            .filter(|id| !self.polys.contains_key(id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Take the answers for *ids*, in order; returns those without a readable one.
+    fn read(&mut self, ids: Vec<crate::sea::TileId>, bodies: Vec<Option<Vec<u8>>>) -> Vec<crate::sea::TileId> {
+        let mut unread = Vec::new();
+        for (id, body) in ids.into_iter().zip(bodies) {
+            match body.and_then(|b| crate::sea::sea_polygons(&b).ok()) {
+                Some(p) => {
+                    self.polys.insert(id, Some(p));
+                }
+                None => unread.push(id),
+            }
+        }
+        unread
+    }
+
+    /// Raise the real sea of these terrain tiles to 0 m.
+    fn level(&mut self, zoom: u32, tiles: &mut [DecodedTile]) {
+        for (x, y, r) in tiles {
+            let Ok((grid, edge)) = r else { continue };
+            if !crate::sea::has_below_zero(grid) {
+                continue;
+            }
+            let (t, v) = ((zoom, *x, *y), crate::sea::sea_tile_for((zoom, *x, *y)));
+            let Some(Some(p)) = self.polys.get(&v) else { continue };
+            if let Some(mask) = crate::sea::sea_mask(p, v, t, *edge) {
+                self.raised += crate::sea::level_sea(grid, &mask);
+            }
+        }
+    }
+
+    /// Vector tiles read, and asked for.
+    fn read_of(&self) -> (usize, usize) {
+        (self.polys.values().filter(|p| p.is_some()).count(), self.polys.len())
+    }
+}
+
+/// Times a vector tile of the sea rule is asked for before its terrain keeps
+/// the source's heights.
+const SEA_TILE_ATTEMPTS: usize = 3;
+
+/// Native counterpart of [`fetch_bodies_web`]: every URL once, the bodies that
+/// answered 2xx, `None` for anything else.
+#[cfg(not(target_arch = "wasm32"))]
+async fn fetch_bodies(client: &reqwest::Client, urls: &[String]) -> Vec<Option<Vec<u8>>> {
+    stream::iter(urls.iter().map(|u| async move {
+        let r = client.get(u).send().await.ok()?;
+        if !r.status().is_success() {
+            return None;
+        }
+        read_body_capped(r).await.ok()
+    }))
+    .buffered(8)
+    .collect()
+    .await
+}
+
 /// What the in-memory strip loop gets per source tile: the bytes the service
 /// sent, or — for a tile the service answered **404** and the browser path
 /// repaired from a coarser zoom — the grid already decoded, since the repair
@@ -3275,7 +3371,8 @@ fn upsample_from_ancestor(anc: &[f32], edge: usize, level: u32, x: u32, y: u32) 
 
 /// Fetch every URL once through the page's fetch (or the global one) and hand
 /// back the bodies that answered 2xx — `None` for anything else, no retry.
-/// Used for ancestor tiles only; the main pool is [`download_all_tiles_web`].
+/// Used for ancestor tiles and the sea's vector tiles; the main pool is
+/// [`download_all_tiles_web`].
 #[cfg(target_arch = "wasm32")]
 async fn fetch_bodies_web(urls: &[String], js_fetch: Option<&js_sys::Function>) -> Vec<Option<Vec<u8>>> {
     use wasm_bindgen::JsCast;
@@ -3740,6 +3837,13 @@ pub fn run_download_tuned(job_file: &Path, tuning: DownloadTuning) -> Result<Dow
             "fetch_bounds is not supported by the file-based download path \
              (sparse output files would read skipped rows as 0 m sea level); \
              omit it, or use the in-memory downloader"
+        );
+    }
+    if job.sea_pbf_template.is_some() {
+        anyhow::bail!(
+            "sea_pbf_template is not supported by the file-based download path \
+             (it would leave the source's sea floor in place); omit it, or use \
+             the in-memory downloader"
         );
     }
 
@@ -5309,7 +5413,9 @@ pub async fn run_download_mem(
     #[cfg(target_arch = "wasm32")]
     on_progress: Option<&dyn Fn(usize, usize)>,
     // Raw JS callback for WASM progress: (phase: u32, done: u32, total: u32).
-    // Phase 0 = download, 1 = decode.
+    // Phase 0 = download, 1 = decode, 2 = assembly. Phase 3, once at the end of
+    // a job with `sea_pbf_template` that needed any: vector tiles read of those
+    // needed (fewer read = some sea still has the source's floor).
     #[cfg(target_arch = "wasm32")]
     js_progress: Option<&js_sys::Function>,
     // Optional JS fetch replacement for every source-tile request:
@@ -5473,6 +5579,7 @@ pub async fn run_download_mem(
     let mut decoded_count: usize = 0;
     #[cfg(target_arch = "wasm32")]
     let mut last_decode_pct5: usize = 0;
+    let mut sea = SeaStage::default();
 
     for (strip_idx, &(sy0, sy1)) in strips.iter().enumerate() {
         let sny = (sy1 - sy0 + 1) as usize;
@@ -5513,8 +5620,7 @@ pub async fn run_download_mem(
         // A tile the browser path already repaired from a coarser zoom
         // arrives decoded and only needs placing.
 
-        let mut results: Vec<(u32, u32, Result<(Vec<f32>, usize)>)> =
-            Vec::with_capacity(raw_results.len());
+        let mut results: Vec<DecodedTile> = Vec::with_capacity(raw_results.len());
         for (tx, ty, raw) in raw_results {
             match raw {
                 Ok(RawTile::Decoded(grid, edge)) => {
@@ -5577,6 +5683,33 @@ pub async fn run_download_mem(
             // Diagnostic: `AETHER_DIAG_FILE`, else stderr.
             crate::diag::err(&format!("[StripMem {}/{}] {} tiles: {} ok, {} FAILED",
                 strip_idx + 1, strips.len(), strip_total, strip_ok, strip_err));
+        }
+
+        // The sea at 0 m, on source samples: once averaged into cells, a shore
+        // cell would keep its share of the sea floor.
+        if let Some(template) = &job.sea_pbf_template {
+            let mut ids = sea.wanted(zoom, &results);
+            for _ in 0..SEA_TILE_ATTEMPTS {
+                if ids.is_empty() {
+                    break;
+                }
+                let urls: Vec<String> = ids
+                    .iter()
+                    .map(|(z, x, y)| {
+                        template
+                            .replace("{z}", &z.to_string())
+                            .replace("{x}", &x.to_string())
+                            .replace("{y}", &y.to_string())
+                    })
+                    .collect();
+                #[cfg(target_arch = "wasm32")]
+                let bodies = fetch_bodies_web(&urls, js_fetch).await;
+                #[cfg(not(target_arch = "wasm32"))]
+                let bodies = fetch_bodies(client, &urls).await;
+                ids = sea.read(ids, bodies);
+            }
+            sea.polys.extend(ids.into_iter().map(|id| (id, None)));
+            sea.level(zoom, &mut results);
         }
 
         // Fix (or re-check) the tile edge, and size the grid to it. A source
@@ -5668,6 +5801,23 @@ pub async fn run_download_mem(
                 &wasm_bindgen::JsValue::from(2u32),
                 &wasm_bindgen::JsValue::from((strip_idx + 1) as u32),
                 &wasm_bindgen::JsValue::from(strips.len() as u32),
+            );
+        }
+    }
+
+    if !sea.polys.is_empty() {
+        let (read, needed) = sea.read_of();
+        eprintln!(
+            "[DownloadMem] sea: {} sample(s) raised to 0 m, {read} of {needed} vector tile(s) read",
+            sea.raised
+        );
+        #[cfg(target_arch = "wasm32")]
+        if let Some(f) = js_progress {
+            let _ = f.call3(
+                &wasm_bindgen::JsValue::NULL,
+                &wasm_bindgen::JsValue::from(3u32),
+                &wasm_bindgen::JsValue::from(read as u32),
+                &wasm_bindgen::JsValue::from(needed as u32),
             );
         }
     }

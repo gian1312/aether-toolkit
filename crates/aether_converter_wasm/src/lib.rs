@@ -19,6 +19,11 @@ use std::io::{Cursor, Write};
 /// source-tile request instead of the global `fetch`, so the page can serve
 /// tiles from its own cache. Omit it (or pass `undefined`) and behaviour is
 /// exactly as before. The job JSON is unchanged either way.
+///
+/// `on_progress(phase, done, total)`: phase 0 = download, 1 = decode,
+/// 2 = assembly. A job with `sea_pbf_template` (CONTRACT §9b, changelog 54)
+/// that needed vector tiles ends with one call of phase 3: how many were read,
+/// of how many needed.
 #[wasm_bindgen]
 pub async fn download_terrain(
     job_json: &str,

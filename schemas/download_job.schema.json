@@ -123,6 +123,14 @@
         }
       }
     },
+    "sea_pbf_template": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "description": "URL template ({z}/{x}/{y}) of vector tiles in the OpenMapTiles schema. A source sample below 0 m that an `ocean` polygon of their layer `water` reaches (it holds the sample's centre, or its outline runs through the sample), and no `lake` polygon, becomes 0 m before the samples are averaged into cells: AWS Terrarium carries the sea floor. The vector tile of terrain tile z/x/y is its ancestor at zoom min(z, max(6, z - 2)); only terrain tiles with something below 0 m ask for one, at most three times; one that cannot be read leaves its terrain as the source has it. Supported by the in-memory downloader only; the file-based `download` CLI rejects jobs carrying it. Additive, aether_converter >= 0.2.16 (older builds ignore it); CONTRACT 9b 'Sea level', changelog 54."
+    },
     "tile_deadline_s": {
       "type": [
         "number",

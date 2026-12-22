@@ -40,15 +40,19 @@ fn version_flag_prints_name_and_semver() {
 /// hardening against hostile tile servers and job files (changelog 52:
 /// response and gzip bodies capped at 64 MiB, no `https` → `http` redirect,
 /// tile edges over 4096 px refused, `tiles[].filename` a plain file name, no
-/// `inf`/`NaN` in the WASM building GeoJSON). Bump the crate version — and
-/// the §1.5 table — with the next capability.
+/// `inf`/`NaN` in the WASM building GeoJSON), 0.2.16 the job field
+/// `sea_pbf_template` of the in-memory `download` (changelog 54: real sea at
+/// 0 m, where a vector tile says it is). Bump the crate version — and the §1.5
+/// table — with the next capability.
 #[test]
 fn version_covers_the_documented_capability_gates() {
     let v: Vec<u32> = env!("CARGO_PKG_VERSION").split('.').map(|p| p.parse().unwrap()).collect();
     assert_eq!(
         v,
-        [0, 2, 15],
-        "CONTRACT §1.5 gates the hardening against hostile tile servers and job files on \
+        [0, 2, 16],
+        "CONTRACT §1.5 gates the in-memory download's `sea_pbf_template` on \
+         aether_converter 0.2.16 (changelog 54), \
+         the hardening against hostile tile servers and job files on \
          aether_converter 0.2.15 (changelog 52), `buildings_pbf_list` (download and batch \
          ingest) on 0.2.14 (changelog 51), the download seam filter (`seam_filter`) on \
          0.2.13 (changelog 49; the peak-RSS lines of changelog 50 came with it), \

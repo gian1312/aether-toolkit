@@ -11,6 +11,10 @@ mod mvt;
 mod plan;
 mod probe;
 mod proc_usage;
+// Reached only by the in-memory downloader (the browser's); the CLI refuses the
+// job field that switches it on.
+#[allow(dead_code)]
+mod sea;
 mod tiff_io;
 
 // The native Windows binary allocates through mimalloc (CONTRACT changelog
